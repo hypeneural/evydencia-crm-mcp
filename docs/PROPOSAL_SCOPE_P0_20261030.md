@@ -50,3 +50,32 @@ cliente antigo não deve admitir novas propostas enquanto não reconhecer o cont
 Testes usam rede/provedores sintéticos. Gate canônico e benchmark pertencem ao SHA final
 registrado na PR. Teste automático não executa tool de envio LIVE. Canário consentido e
 rastreamento de T0 são verificações operacionais separadas, não smoke genérico.
+
+## P0 #512 — aceite durável V2 (candidato, não implantado)
+
+O gateway negocia X-Evydencia-Proposal-Contract: 2 na prévia e na consulta.
+Se o CRM devolver contrato V2 válido, somente o worker MCP conserva preview_token
+e o inclui no único POST de agendamento. O token não integra a saída MCP.
+
+HTTP 202 significa accepted=true e scheduled=false. O protocolo continua no
+journal e a consulta GET recupera accepted/queued/processing até o recibo real.
+O backend materializa, faz retry e recupera a primeira etapa; não é necessário
+repetir a ferramenta de envio para fazer o worker funcionar. GET não gera POST.
+
+O command_fingerprint HMAC inclui telefone e nome normalizados pelo adaptador,
+modalidade, autorização T0 e modo normal. Um UUID não pode devolver como seu o
+recibo de outro comando. Históricos sem esse metadado continuam consultáveis,
+mas não autorizam replay de escrita por equivalência presumida. O journal
+anterior e o aceite OAuth foram preservados; nenhum dado de cliente foi copiado.
+
+Erro HTTP da prévia conserva o código original, status, fase e retryable. Falha
+de transporte é distinguida de falha de journal. Nenhum desses erros gera POST
+de agendamento. Só autorizações explícitas aceitam T0; V1 permanece compatível.
+
+RED focal: 7 PASS / 4 FAIL antes da correção (causa do 503, comando alterado,
+recuperação e 202). Depois, 50 testes focais dos três módulos passaram; os testes
+adicionais e validate:local no SHA final serão registrados na PR #32.
+Sem merge, deploy ou disparo real. A ativação CRM #512 tem flag OFF e depende
+de consumidores compatíveis, RC e GO próprios. Rollback desativa novos aceites,
+preservando journal, esquema, consulta e reconciliação; não reabilitar escrita
+num build anterior que ignore o command_fingerprint ou a semântica 202.

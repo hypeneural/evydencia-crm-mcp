@@ -67,7 +67,9 @@ test('HTTP response loss after commit reconciles same UUID across restart with n
  const pending=await dispatcher.send(payload);assert.equal(pending.resolution,'inconclusive');assert.ok(pending.request_id);
  const restarted=createProposalDispatcher({...dependencies,journal:createProposalIntentJournal(options)});
  const result=await restarted.send({...payload,name:'Changed synthetic name',allowInitialOnly:true});
- assert.equal(result.resolution,'confirmed');assert.equal(result.request_id,pending.request_id);assert.equal(state.post.length,1);
+ assert.equal(result.scheduled,false);assert.equal(result.error_code,'IDEMPOTENCY_PAYLOAD_MISMATCH');
+ const recovered=await restarted.send(payload);
+ assert.equal(recovered.resolution,'confirmed');assert.equal(recovered.request_id,pending.request_id);assert.equal(state.post.length,1);
 });
 
 test('absent, pending, malformed and mismatched-scope outcomes keep the reference blocked',async t=>{
@@ -123,4 +125,65 @@ test('actual synthetic Laravel #459 envelopes are accepted without inferring del
  assert.match(result.message,/não a entrega/);
  assert.equal((await journal.byRequest({actor,requestId:result.request_id})).outcome.delivery_scope,'full_cadence');
  assert.equal((await dispatcher.consult(result.request_id)).resolution,'confirmed');assert.equal(state.post.length,1);
+});
+
+test('same UUID cannot claim the receipt of a changed immutable command',async t=>{
+ const {state,dispatcher}=await fixture(t);
+ const first=await dispatcher.send(payload);
+ for(const change of [{name:'Other synthetic'},{phone:'48999990002'},{allowInitialOnly:true}]){
+  const conflict=await dispatcher.send({...payload,...change,requestId:first.request_id});
+  assert.equal(conflict.scheduled,false);assert.equal(conflict.error_code,'IDEMPOTENCY_PAYLOAD_MISMATCH');
+ }
+ assert.equal((await dispatcher.send({...payload,requestId:first.request_id})).resolution,'confirmed');
+ assert.equal(state.post.length,1);
+});
+
+test('preview HTTP 503 preserves the upstream cause and never starts a scheduling POST',async t=>{
+ const {state,dependencies}=await fixture(t);
+ const dispatcher=createProposalDispatcher({...dependencies,preview:async()=>({
+  ok:false,status:503,json:{message:'Verificando o worker da proposta',error:{code:'PROPOSAL_FLOW_UNAVAILABLE',retryable:true}},
+ })});
+ const result=await dispatcher.send(payload);
+ assert.equal(result.error_code,'PROPOSAL_FLOW_UNAVAILABLE');
+ assert.equal(result.http_status,503);assert.equal(result.upstream_phase,'preview');
+ assert.equal(result.request_id,null);assert.equal(state.post.length,0);
+});
+
+test('202 acceptance stays distinct from scheduling and survives gateway restart',async t=>{
+ const {state,dependencies,journal,options}=await fixture(t);
+ const dispatcher=createProposalDispatcher({...dependencies,
+  preview:async()=>ok({ready:true,contract_version:2,preview_token:'synthetic-preview',
+   delivery_scope:'full_cadence',authorized_delivery_scopes:['full_cadence','initial_whatsapp_only']}),
+  schedule:async(body,headers)=>{
+   state.post.push(body);assert.equal(body.preview_token,'synthetic-preview');
+   assert.equal(headers['X-Evydencia-Proposal-Contract'],'2');
+   return {ok:true,status:202,json:{data:{status:'accepted',request_id:body.request_id,
+    requested_delivery_scope:'full_cadence',accepted_at:'2026-11-12T13:00:00Z',expires_at:'2026-11-12T13:30:00Z'}}};
+  },
+ });
+ const first=await dispatcher.send(payload);
+ assert.equal(first.status,'accepted');assert.equal(first.scheduled,false);assert.equal(first.accepted,true);
+ assert.equal((await journal.byRequest({actor,requestId:first.request_id})).outcome,null);
+ const restarted=createProposalDispatcher({...dependencies,journal:createProposalIntentJournal(options),
+  outcome:async id=>ok({proposal_request_id:id,resolution:'inconclusive',status:'queued',
+   requested_delivery_scope:'full_cadence',delivery_scope:'unknown',accepted_at:'2026-11-12T13:00:00Z'})});
+ const recovered=await restarted.send({...payload,requestId:first.request_id});
+ assert.equal(recovered.status,'queued');assert.equal(recovered.scheduled,false);assert.equal(recovered.accepted,true);
+ assert.equal(state.post.length,1);
+});
+test('a preview transport timeout is not mislabeled as a journal failure',async t=>{
+ const {state,dependencies}=await fixture(t);
+ const dispatcher=createProposalDispatcher({...dependencies,preview:async()=>{throw new DOMException('synthetic','TimeoutError')}});
+ const result=await dispatcher.send(payload);
+ assert.equal(result.error_code,'PROPOSAL_PREVIEW_UNAVAILABLE');assert.equal(result.cause,'timeout');
+ assert.equal(result.upstream_phase,'preview');assert.equal(state.post.length,0);
+});
+
+test('legacy journal references stay readable but cannot authorize an unprovable write replay',async t=>{
+ const {state,journal,dispatcher}=await fixture(t);
+ const old=await journal.begin({actor,phone,fingerprint:'a'.repeat(64),deliveryScope:'full_cadence'});
+ const write=await dispatcher.send({...payload,requestId:old.intent.request_id});
+ assert.equal(write.error_code,'PROPOSAL_REQUEST_PAYLOAD_UNVERIFIED');assert.equal(write.scheduled,false);
+ assert.equal(state.post.length,0);
+ assert.equal((await dispatcher.consult(old.intent.request_id)).resolution,'confirmed');
 });

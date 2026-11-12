@@ -22,3 +22,13 @@ PROPOSAL_DELIVERY_SCOPE_CHANGED não repetem POST. Veja PROPOSAL_SCOPE_P0_202610
 ## APIs públicas
 GET `/health/live`; GET `/api/public/v1/agenda/campaigns/{slug}`; GET `/api/public/v1/agenda/campaigns/{slug}/availability?package=slug&dateFrom=YYYY-MM-DD&dateTo=YYYY-MM-DD`.
 Não afirmar reserva concluída a partir de disponibilidade pública.
+
+## Negociação V2 de propostas — CRM #512 (opt-in)
+
+Cabeçalho X-Evydencia-Proposal-Contract: 2 nas mesmas rotas, sujeito à flag do CRM.
+A prévia V2 separa regras comerciais de prontidão do worker. O POST confirmado
+retorna 202 accepted após commit, com request_id, accepted_at, expires_at e
+requested_delivery_scope. O token da prévia permanece privado no adaptador.
+GET fornece estado do protocolo e, quando comprovado, estado do provedor.
+201/200 scheduled continuam sendo o contrato V1. Nenhum cliente deduz entrega
+por aceite ou agendamento. O MCP consulta UUID já persistido e não repete POST.

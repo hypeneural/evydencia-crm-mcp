@@ -652,6 +652,11 @@ const OUT_PROPOSAL_PREVIEW=z.looseObject({
  message:z.string().nullish()
 });
 const OUT_PROPOSAL_DISPATCH=z.looseObject({
+ accepted:z.boolean().optional(),
+ accepted_at:z.string().datetime().nullish(),
+ expires_at:z.string().datetime().nullish(),
+ requested_delivery_scope:z.enum(['full_cadence','initial_whatsapp_only']).optional(),
+ provider_status:z.enum(['pending','accepted','delivered','read','unknown']).optional(),
  scheduled:z.boolean(),
  resolution:z.enum(['confirmed','rejected','inconclusive']),
  delivery_scope:z.enum(['full_cadence','initial_whatsapp_only','unknown']),
@@ -883,11 +888,12 @@ async function liveServer(auth,{cfg,fetchFn,operators,log,zapi,zapiDiag,perf,pri
   if(typeof rawPhone!=='string'||!rawPhone.trim())return null;
   try{return await crm.customer(phone(rawPhone))}catch{return null}
  };
- // Proposal POSTs can wait for the real worker and the provider health check.
- // Keep the ordinary CRM reads and the outcome lookup on the shorter deadline.
+ // Opt-in V2 commits quickly; legacy scheduling keeps its bounded deadline.
+ // A timeout never retries a POST: the durable UUID is reconciled by GET.
  const proposalPostTimeoutMs=Math.max(cfg.crmTimeoutMs,25_000);
  const callExtensionPost=async(path,body,extraHeaders={})=>{
-  const controller=new AbortController(),timeout=setTimeout(()=>controller.abort(),proposalPostTimeoutMs);
+  const deadline=extraHeaders['X-Evydencia-Proposal-Contract']==='2'?Math.max(cfg.crmTimeoutMs,8_000):proposalPostTimeoutMs;
+  const controller=new AbortController(),timeout=setTimeout(()=>controller.abort(),deadline);
   try{
    const r=await fetchFn(new URL(cfg.crmBaseUrl+path),{
     method:'POST',redirect:'error',signal:controller.signal,
@@ -907,7 +913,7 @@ async function liveServer(auth,{cfg,fetchFn,operators,log,zapi,zapiDiag,perf,pri
   try{
    const r=await fetchFn(new URL(cfg.crmBaseUrl+'/api/v1/extension/proposals/requests/'+requestId),{
     method:'GET',redirect:'error',signal:controller.signal,cache:'no-store',
-    headers:{Accept:'application/json',Authorization:'Bearer '+ex.upstream,'Cache-Control':'no-store'}
+    headers:{Accept:'application/json',Authorization:'Bearer '+ex.upstream,'Cache-Control':'no-store','X-Evydencia-Proposal-Contract':'2'}
    });
    if(r.redirected)throw Error('crm_redirect_forbidden');
    return {status:r.status,ok:r.ok,json:await r.json()};
@@ -915,7 +921,7 @@ async function liveServer(auth,{cfg,fetchFn,operators,log,zapi,zapiDiag,perf,pri
  };
  const proposals=createProposalDispatcher({journal:proposalJournal,
   actor:{operatorId:ex.operatorId,origin:cfg.crmBaseUrl},
-  preview:body=>callExtensionPost('/api/v1/extension/proposals/preview',body),
+  preview:body=>callExtensionPost('/api/v1/extension/proposals/preview',body,{'X-Evydencia-Proposal-Contract':'2'}),
   schedule:(body,headers)=>callExtensionPost('/api/v1/extension/proposals/schedule',body,headers),outcome:proposalOutcome});
  const safe=(tool,fn)=>async(input,ctx)=>{
   const t0=performance.now();
@@ -1289,7 +1295,7 @@ async function liveServer(auth,{cfg,fetchFn,operators,log,zapi,zapiDiag,perf,pri
    if(!ex.canReadProposal)throw Error('insufficient_operator_scope');
    const normPhone=phone(telefone);
    const normName=proposalName(nome)??null;
-   const {ok,status,json}=await callExtensionPost('/api/v1/extension/proposals/preview',{phone:normPhone,name:normName});
+   const {ok,status,json}=await callExtensionPost('/api/v1/extension/proposals/preview',{phone:normPhone,name:normName},{'X-Evydencia-Proposal-Contract':'2'});
    if(!ok){
     const err=json?.error||{};
     return {ready:false,scheduled:false,http_status:status,error_code:err.code||'PROPOSAL_NOT_ELIGIBLE',message:err.message||'Não foi possível gerar a prévia da proposta.',retryable:Boolean(err.retryable)};
