@@ -24,6 +24,7 @@ const OPS={
 };
 const INTERNAL_TOK='fake-internal-crm-read-token-000001';
 const SLOW_PROPOSAL_PHONE='11999990625';
+const DURABLE_PROPOSAL_PHONE='11999990626';
 const revoked=new Set(),crmLog=[],logs=[],secrets=[...Object.keys(OPS),INTERNAL_TOK],proposalReceipts=new Map();
 const journalFolders=[];
 async function proposalJournalFolder(){const folder=await mkdtemp(join(tmpdir(),'evy-gateway-proposals-'));await chmod(folder,0o700);journalFolders.push(folder);return folder}
@@ -56,6 +57,20 @@ before(async()=>{
    let raw='';req.on('data',c=>raw+=c);req.on('end',async()=>{
     const body=JSON.parse(raw||'{}');
     if(body.phone===SLOW_PROPOSAL_PHONE)await new Promise(resolve=>setTimeout(resolve,650));
+    if(body.phone===DURABLE_PROPOSAL_PHONE){
+     if(req.headers['x-evydencia-proposal-contract']!=='2')return send(422,'{}');
+     if(u.pathname==='/api/v1/extension/proposals/preview')return send(200,env1({
+      ready:true,contract_version:2,delivery_scope:'full_cadence',preview_token:'synthetic-private-approval',
+      authorized_delivery_scopes:['full_cadence','initial_whatsapp_only']}));
+     if(u.pathname==='/api/v1/extension/proposals/schedule'){
+      if(body.preview_token!=='synthetic-private-approval')return send(422,'{}');
+      const receipt={status:'accepted',request_id:body.request_id,requested_delivery_scope:'full_cadence',
+       accepted_at:'2026-11-12T13:00:00Z',expires_at:'2026-11-12T13:30:00Z'};
+      proposalReceipts.set(tok+':'+body.request_id,{...receipt,proposal_request_id:body.request_id,
+       status:'queued',resolution:'inconclusive',delivery_scope:'unknown'});
+      return send(202,env1(receipt));
+     }
+    }
     if(u.pathname==='/api/v1/extension/proposals/preview')
      return send(200,env1({ready:true,delivery_scope:'full_cadence',variant:body.name?'with_name':'without_name',recipient:{name:body.name||null,has_name:Boolean(body.name)},campaign:{id:415,type:'christmas_proposal'},message:body.name?`Olá, ${body.name}! Proposta Natal 2026`:'Olá! Proposta Natal 2026'}));
     if(u.pathname==='/api/v1/extension/proposals/schedule'){
@@ -1003,4 +1018,24 @@ test('Issue #27 P0 — incremental OAuth authorization for print.jobs.write, sco
  }finally{
   await g.close();
  }
+});
+
+test('durable proposal API negotiates V2, protects its approval and never repeats POST',async()=>{
+ const g=gw({EVYD_INTERNAL_READ_TOKEN:INTERNAL_TOK,EVYD_ENABLE_OPERATOR_FULL_CRM:'1',EVYD_PROPOSAL_JOURNAL_DIR:await proposalJournalFolder()});
+ const {tokens}=await connect(g,'fake-op7-write-00003',{scope:'crm.read crm.proposal.write'});
+ const client=await mcp(g,tokens.access_token);
+ const requestId='bbaa4455-4321-4234-8765-123456789abd';
+ try{
+  crmLog.length=0;
+  const args={telefone:DURABLE_PROPOSAL_PHONE,confirmado_pelo_operador:true,request_id:requestId};
+  const sent=await client.callTool({name:'crm_enviar_proposta_natal',arguments:args});
+  assert.equal(sent.structuredContent?.status,'accepted');
+  assert.equal(sent.structuredContent?.scheduled,false);
+  assert.equal(sent.structuredContent?.accepted,true);
+  assert.ok(!JSON.stringify(sent).includes('synthetic-private-approval'));
+  const recovered=await client.callTool({name:'crm_enviar_proposta_natal',arguments:args});
+  assert.equal(recovered.structuredContent?.status,'queued');
+  assert.equal(recovered.structuredContent?.scheduled,false);
+  assert.equal(crmLog.filter(x=>x.path==='/api/v1/extension/proposals/schedule').length,1);
+ }finally{await client.close()}
 });

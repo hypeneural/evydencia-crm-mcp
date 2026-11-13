@@ -68,7 +68,9 @@ export function createProposalIntentJournal({directory,key,now=()=>Date.now()}={
   }
  }
  function validateIntent(value,actor,context,generation){
-  if(!keys(value,['version','actor','context','generation','request_id','fingerprint','delivery_scope','created_at'])
+  const fields=['version','actor','context','generation','request_id','fingerprint','delivery_scope','created_at'];
+  if(value&&Object.hasOwn(value,'command_fingerprint'))fields.push('command_fingerprint');
+  if(!keys(value,fields)||(fields.includes('command_fingerprint')&&!HASH.test(value.command_fingerprint))
    ||value.version!==1||value.actor!==actor||value.context!==context||value.generation!==generation
    ||!UUID.test(value.request_id)||!HASH.test(value.fingerprint)||!SCOPES.has(value.delivery_scope)
    ||typeof value.created_at!=='string'||!Number.isFinite(Date.parse(value.created_at)))fail('proposal_journal_invalid_record');
@@ -139,15 +141,17 @@ export function createProposalIntentJournal({directory,key,now=()=>Date.now()}={
   }
   return sanitized;
  }
- async function begin({actor,phone,fingerprint,deliveryScope,requestId}){
-  if(!HASH.test(fingerprint)||!SCOPES.has(deliveryScope)||(requestId!==undefined&&!UUID.test(requestId)))fail('proposal_journal_invalid_context');
+ async function begin({actor,phone,fingerprint,deliveryScope,requestId,commandFingerprint}){
+  if(!HASH.test(fingerprint)||!SCOPES.has(deliveryScope)||(requestId!==undefined&&!UUID.test(requestId))
+    ||(commandFingerprint!==undefined&&!HASH.test(commandFingerprint)))fail('proposal_journal_invalid_context');
   const previous=await latest({actor,phone});
   if(previous&&previous.outcome?.resolution!=='rejected')return {created:false,intent:previous};
   const generation=(previous?.generation??0)+1;
   if(generation>1000)fail('proposal_journal_limit');
   const actorId=actorHash(actor),context=contextHash(actor,phone),path=await contextDirectory(context,true);
   const intent={version:1,actor:actorId,context,generation,request_id:(requestId??randomUUID()).toLowerCase(),
-   fingerprint,delivery_scope:deliveryScope,created_at:new Date(now()).toISOString()};
+   fingerprint,delivery_scope:deliveryScope,created_at:new Date(now()).toISOString(),
+   ...(commandFingerprint===undefined?{}:{command_fingerprint:commandFingerprint})};
   if(!await create(join(path,number(generation)+'.intent.json'),intent))return {created:false,intent:await latest({actor,phone})};
   const parent=join(root,'requests');await directoryAt(parent,true);
   const actorPath=join(parent,actorId);await directoryAt(actorPath,true);
