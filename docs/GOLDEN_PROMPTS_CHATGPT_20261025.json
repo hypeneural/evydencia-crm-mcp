@@ -257,6 +257,127 @@
       },
       "classification": "read_only",
       "should_send_external_message": false
+    },
+    {
+      "id": "campaigns-list-all",
+      "prompt": "Liste todas as campanhas cadastradas.",
+      "expected_tool": "crm_campanhas_listar",
+      "expected_args": {},
+      "classification": "read",
+      "should_send_external_message": false
+    },
+    {
+      "id": "campaigns-discover-natal-2024",
+      "prompt": "Quais campanhas de proposta de Natal 2024 existem?",
+      "expected_tool": "crm_campanhas_listar",
+      "expected_args": {
+        "produto": "natal",
+        "ano": 2024,
+        "apenas_propostas": true
+      },
+      "classification": "read",
+      "should_send_external_message": false
+    },
+    {
+      "id": "campaigns-contacts-latest-200",
+      "prompt": "Traga os últimos 200 leads de Natal 2026 com nome, WhatsApp e data/hora.",
+      "expected_tool": "crm_campanhas_contatos",
+      "expected_args": {
+        "produto": "natal",
+        "ano": 2026,
+        "limite": 200,
+        "ordenacao": "mais_recentes"
+      },
+      "classification": "read",
+      "should_send_external_message": false
+    },
+    {
+      "id": "campaigns-contacts-multi-500",
+      "prompt": "Traga 500 contatos da campanha Proposta Natal 2026.",
+      "expected_tool": "crm_campanhas_contatos",
+      "expected_args": {
+        "campanha_nome": "Proposta Natal 2026",
+        "limite": 200,
+        "todos": true
+      },
+      "classification": "read",
+      "should_send_external_message": false
+    },
+    {
+      "id": "proposals-2024-not-bought-2026",
+      "prompt": "Quem recebeu proposta em 2024 e não comprou em 2026?",
+      "expected_tool": "crm_propostas_listar",
+      "expected_args": {
+        "ano": 2024,
+        "comprou": false,
+        "comprou_no_ano": 2026,
+        "escopo_compra": "natal"
+      },
+      "classification": "read",
+      "should_send_external_message": false
+    },
+    {
+      "id": "campaigns-leads-today",
+      "prompt": "Quais leads entraram hoje?",
+      "expected_tool": "crm_campanhas_contatos",
+      "expected_args": {
+        "hoje": true
+      },
+      "classification": "read",
+      "should_send_external_message": false
+    },
+    {
+      "id": "proposals-compare-3-years",
+      "prompt": "Compare as propostas dos últimos 3 anos.",
+      "expected_tool": "crm_campanhas_estatisticas",
+      "expected_args": {
+        "fonte": "propostas",
+        "agrupar_por": "ano",
+        "anos": [
+          2024,
+          2025,
+          2026
+        ]
+      },
+      "classification": "read",
+      "should_send_external_message": false
+    },
+    {
+      "id": "campaigns-top-ranking",
+      "prompt": "Quais campanhas têm mais leads?",
+      "expected_tool": "crm_campanhas_estatisticas",
+      "expected_args": {
+        "fonte": "campanhas",
+        "agrupar_por": "campanha"
+      },
+      "classification": "read",
+      "should_send_external_message": false
+    },
+    {
+      "id": "campaigns-export-csv",
+      "prompt": "Exporte todos os contatos das campanhas de 2024, 2025 e 2026 para CSV.",
+      "expected_tool": "crm_campanhas_exportar_contatos",
+      "expected_args": {
+        "fonte": "contatos",
+        "formato": "csv",
+        "anos": [
+          2024,
+          2025,
+          2026
+        ]
+      },
+      "classification": "export",
+      "should_send_external_message": false
+    },
+    {
+      "id": "campaigns-locate-contact-history",
+      "prompt": "Localize o contato sintético (48) 99999-0000 em todas as campanhas históricas.",
+      "expected_tool": "crm_campanhas_contatos",
+      "expected_args": {
+        "telefone": "(48) 99999-0000"
+      },
+      "classification": "read",
+      "should_send_external_message": false
     }
   ]
 }

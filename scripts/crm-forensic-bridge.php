@@ -55,28 +55,62 @@ use Illuminate\Support\Str;
 
 $forensicStartedMs = hrtime(true) / 1_000_000;
 
-// Enforce mathematical read-only safety at the database session and query-listener levels.
-DB::statement('SET SESSION TRANSACTION READ ONLY');
+// Enforce mathematical read-only safety at the database session and query-listener levels,
+// including automatic re-assertion if PDO reconnects during execution.
+$evyReadOnlyPdoId = null;
+$evyGuardReentering = false;
+$evyEnsureReadOnlySession = static function () use (&$evyReadOnlyPdoId, &$evyGuardReentering): void {
+    if ($evyGuardReentering) {
+        return;
+    }
+    $conn = DB::connection();
+    $pdo = $conn->getPdo();
+    $pdoId = spl_object_id($pdo);
+    if ($evyReadOnlyPdoId === $pdoId) {
+        return;
+    }
+    $evyGuardReentering = true;
+    try {
+        if ($conn->getDriverName() === 'mysql') {
+            DB::statement('SET SESSION TRANSACTION READ ONLY');
+            $ro = DB::selectOne('SELECT @@transaction_read_only AS ro');
+            if ((int) ($ro->ro ?? 0) !== 1) {
+                throw new RuntimeException('forensic_bridge_readonly_verification_failed');
+            }
+        }
+        $evyReadOnlyPdoId = $pdoId;
+    } finally {
+        $evyGuardReentering = false;
+    }
+};
+$evyEnsureReadOnlySession();
 $conn = DB::connection();
 if (method_exists($conn, 'beforeExecuting')) {
-    $conn->beforeExecuting(static function (string $query): void {
+    $conn->beforeExecuting(static function (string $query) use ($evyEnsureReadOnlySession): void {
         if (!preg_match('/^\s*(select|show|describe|explain|set\s+session\s+transaction\s+read\s+only)\b/i', $query)) {
             throw new RuntimeException('forensic_bridge_write_blocked');
         }
+        $evyEnsureReadOnlySession();
     });
 }
 DB::enableQueryLog();
 
-function emitForensicJson(array $data, float $startedAtMs): never
+function emitForensicJson(array $data, float $startedAtMs, ?object $sqlTelemetry = null): never
 {
-    $log = DB::getQueryLog();
-    $sqlMs = 0.0;
-    foreach ($log as $entry) {
-        $sqlMs += (float) ($entry['time'] ?? 0.0);
+    if ($sqlTelemetry !== null && isset($sqlTelemetry->count, $sqlTelemetry->ms)) {
+        $sqlCount = (int) $sqlTelemetry->count;
+        $sqlMs = (float) $sqlTelemetry->ms;
+    } else {
+        $log = DB::getQueryLog();
+        $sqlCount = count($log);
+        $sqlMs = 0.0;
+        foreach ($log as $entry) {
+            $sqlMs += (float) ($entry['time'] ?? 0.0);
+        }
     }
     $data['bridge_telemetry'] = [
         'php_ms' => round((hrtime(true) / 1_000_000) - $startedAtMs, 2),
-        'sql_count' => count($log),
+        'sql_count' => $sqlCount,
         'sql_ms' => round($sqlMs, 2),
     ];
     echo json_encode($data, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
@@ -1788,6 +1822,10 @@ if ($action === 'meta.audience.schema.preflight') {
 
 if ($action === "meta.audience.read" || $action === "meta.audience.extract" || $action === "meta.audience.preview") {
     require __DIR__ . "/crm-meta-audience-read.php";
+}
+
+if (in_array($action, ['campaigns.list', 'campaigns.contacts', 'campaigns.proposals', 'campaigns.statistics', 'campaigns.export.read'], true)) {
+    require __DIR__ . '/lib/campaigns/campaign-bridge-dispatch.php';
 }
 
 fwrite(STDERR, json_encode(['error' => 'unknown_forensic_action']) . "\n");

@@ -28,3 +28,28 @@ test('financial prompts select CRM and cannot mutate WhatsApp',()=>{
  assert.ok(negatives.length>=3);
  assert.ok(negatives.every(c=>!String(c.expected_tool).startsWith('zapi_send_')));
 });
+
+test('universal campaign intelligence golden set covers discovery, contacts, proposals, stats, export and history',()=>{
+ const requiredCampaignIds=[
+  'campaigns-list-all',
+  'campaigns-discover-natal-2024',
+  'campaigns-contacts-latest-200',
+  'campaigns-contacts-multi-500',
+  'proposals-2024-not-bought-2026',
+  'campaigns-leads-today',
+  'proposals-compare-3-years',
+  'campaigns-top-ranking',
+  'campaigns-export-csv',
+  'campaigns-locate-contact-history'
+ ];
+ const byId=new Map(golden.cases.map(c=>[c.id,c]));
+ for(const id of requiredCampaignIds){
+  const item=byId.get(id);
+  assert.ok(item,'missing universal campaign golden prompt: '+id);
+  assert.equal(item.should_send_external_message,false);
+  assert.ok(['crm_campanhas_listar','crm_campanhas_contatos','crm_propostas_listar','crm_campanhas_estatisticas','crm_campanhas_exportar_contatos'].includes(item.expected_tool));
+ }
+ assert.equal(byId.get('proposals-2024-not-bought-2026').expected_args.comprou,false);
+ assert.equal(byId.get('proposals-2024-not-bought-2026').expected_args.comprou_no_ano,2026);
+ assert.equal(byId.get('campaigns-export-csv').expected_tool,'crm_campanhas_exportar_contatos');
+});
