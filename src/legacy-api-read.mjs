@@ -1067,7 +1067,7 @@ export function legacyReadClient({baseUrl,token,fetchFn=fetch,timeoutMs=7000,inc
   return 15000;
  };
 
- async function execPhpJsonBridge(scriptPath,payload,{bridgeTimeoutMs,kind,fresh=false,maxOutputBytes=MAX_BRIDGE_STDOUT_BYTES}){
+ async function execPhpJsonBridge(scriptPath,payload,{bridgeTimeoutMs,kind,fresh=false,maxOutputBytes=MAX_BRIDGE_STDOUT_BYTES,stdinPayload=null}){
   assertOperatorAuthorized();
   const crmAppPath=process.env.EVYD_CRM_APP_PATH||'/var/www/evydencia/current';
   const cacheKey=buildScopedBridgeCacheKey({
@@ -1083,7 +1083,7 @@ export function legacyReadClient({baseUrl,token,fetchFn=fetch,timeoutMs=7000,inc
   });
   try{
    return await SHARED_BRIDGE_READ_CACHE.execute(cacheKey,async()=>{
-    const {stdout}=await spawnPhpBridgeStdin(scriptPath,JSON.stringify(payload),{
+    const {stdout}=await spawnPhpBridgeStdin(scriptPath,JSON.stringify(stdinPayload??payload),{
      timeoutMs:bridgeTimeoutMs,
      maxBuffer:maxOutputBytes,
      env:{...process.env,EVYD_CRM_APP_PATH:crmAppPath}
@@ -1104,12 +1104,17 @@ export function legacyReadClient({baseUrl,token,fetchFn=fetch,timeoutMs=7000,inc
 
  async function runForensicBridge(payload,{fresh=false}={}){
   const audience=payload?.action==='meta.audience.read';
+  const campaignExport=payload?.action==='campaigns.export.read';
+  const campaign=typeof payload?.action==='string'&&payload.action.startsWith('campaigns.');
+  const stdinPayload=campaign
+   ?{...payload,_operator_id:opCtx?.operatorId||'standalone',_cursor_secret:typeof opCtx?.campaignCursorKey==='string'?opCtx.campaignCursorKey:''}
+   :payload;
   return await execPhpJsonBridge(FORENSIC_BRIDGE_SCRIPT,payload,{
-   // Full audience scan may be slower than a single-order lookup; do not
-   // raise global timeouts and NEVER retry side effects (bridge is read-only).
-   bridgeTimeoutMs:audience?Math.max(timeoutMs,45000):Math.max(timeoutMs,15000),
+   // Full audience scan and chunked campaign exports may be slower than a single-order lookup;
+   // do not raise global timeouts and NEVER retry side effects (bridge is read-only).
+   bridgeTimeoutMs:audience?Math.max(timeoutMs,45000):(campaignExport?Math.max(timeoutMs,25000):(campaign?Math.max(timeoutMs,20000):Math.max(timeoutMs,15000))),
    maxOutputBytes:audience?MAX_META_AUDIENCE_STDOUT_BYTES:MAX_BRIDGE_STDOUT_BYTES,
-   kind:'forensic_bridge',fresh
+   kind:'forensic_bridge',fresh,stdinPayload
   });
  }
 
@@ -1555,6 +1560,36 @@ export function legacyReadClient({baseUrl,token,fetchFn=fetch,timeoutMs=7000,inc
    assertOperatorAuthorized();
    if(!canUseForensicBridge())fail('meta_audience_bridge_unavailable');
    return await runForensicBridge({action:'meta.audience.read',year:2026,legal_basis_policy},{fresh});
+  },
+  async campaignsList(params={}){
+   assertOperatorAuthorized();
+   if(!canUseForensicBridge())fail('campaign_bridge_unavailable');
+   const {_operator_id,_cursor_secret,...clean}=value(params);
+   return await runForensicBridge({...clean,action:'campaigns.list'});
+  },
+  async campaignsContacts(params={}){
+   assertOperatorAuthorized();
+   if(!canUseForensicBridge())fail('campaign_bridge_unavailable');
+   const {_operator_id,_cursor_secret,...clean}=value(params);
+   return await runForensicBridge({...clean,action:'campaigns.contacts'});
+  },
+  async campaignsProposals(params={}){
+   assertOperatorAuthorized();
+   if(!canUseForensicBridge())fail('campaign_bridge_unavailable');
+   const {_operator_id,_cursor_secret,...clean}=value(params);
+   return await runForensicBridge({...clean,action:'campaigns.proposals'});
+  },
+  async campaignsStatistics(params={}){
+   assertOperatorAuthorized();
+   if(!canUseForensicBridge())fail('campaign_bridge_unavailable');
+   const {_operator_id,_cursor_secret,...clean}=value(params);
+   return await runForensicBridge({...clean,action:'campaigns.statistics'});
+  },
+  async campaignsExportChunk(params={}){
+   assertOperatorAuthorized();
+   if(!canUseForensicBridge())fail('campaign_bridge_unavailable');
+   const {_operator_id,_cursor_secret,...clean}=value(params);
+   return await runForensicBridge({...clean,action:'campaigns.export.read'},{fresh:true});
   },
   async zapiConnectionHistory({instanceId,limit=25}={}){
    if(typeof instanceId!=='string'||!/^[A-Za-z0-9_-]{4,80}$/.test(instanceId.trim()))fail('invalid_zapi_instance_id');

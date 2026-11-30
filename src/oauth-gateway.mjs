@@ -18,7 +18,8 @@ export const SCOPE_ORDERS_READY_WRITE='crm.orders.write';
 export const SCOPE_ZAPI_SEND='zapi.message.send';
 export const SCOPE_ZAPI_GROUP='zapi.group.manage';
 export const SCOPE_AUDIENCE_EXPORT='crm.audience.export';
-export const ALL_WRITE_SCOPES=Object.freeze([SCOPE_PROPOSAL_WRITE,SCOPE_PRINT_WRITE,SCOPE_ORDERS_READY_WRITE,SCOPE_ZAPI_SEND,SCOPE_ZAPI_GROUP,SCOPE_AUDIENCE_EXPORT]);
+export const SCOPE_CAMPAIGNS_EXPORT='crm.campaigns.export';
+export const ALL_WRITE_SCOPES=Object.freeze([SCOPE_PROPOSAL_WRITE,SCOPE_PRINT_WRITE,SCOPE_ORDERS_READY_WRITE,SCOPE_ZAPI_SEND,SCOPE_ZAPI_GROUP,SCOPE_AUDIENCE_EXPORT,SCOPE_CAMPAIGNS_EXPORT]);
 export function supportedGatewayScopes(cfg){
  return [
   GATEWAY_SCOPE,
@@ -26,7 +27,8 @@ export function supportedGatewayScopes(cfg){
   ...(cfg.printserverEnabled&&cfg.operatorFullCrm&&!cfg.strictReadOnlyToken?[SCOPE_PRINT_WRITE]:[]),
   ...(cfg.malotesReadyEnabled&&cfg.operatorFullCrm&&!cfg.strictReadOnlyToken?[SCOPE_ORDERS_READY_WRITE]:[]),
   ...(cfg.zapiEnabled?[SCOPE_ZAPI_SEND,SCOPE_ZAPI_GROUP]:[]),
-  ...(cfg.metaAudienceEnabled&&cfg.audienceExportEnabled&&cfg.operatorFullCrm&&!cfg.strictReadOnlyToken?[SCOPE_AUDIENCE_EXPORT]:[])
+  ...(cfg.metaAudienceEnabled&&cfg.audienceExportEnabled&&cfg.operatorFullCrm&&!cfg.strictReadOnlyToken?[SCOPE_AUDIENCE_EXPORT]:[]),
+  ...(cfg.campaignIntelligenceEnabled&&cfg.campaignExportEnabled&&cfg.operatorFullCrm&&!cfg.strictReadOnlyToken?[SCOPE_CAMPAIGNS_EXPORT]:[])
  ];
 }
 // ChatGPT uses the stable redirect when the AS advertises RFC 9207 `iss`; otherwise a per-connection callback.
@@ -65,6 +67,9 @@ export function gatewayConfig(env){
  const audienceOps=String(env.EVYD_AUDIENCE_ALLOWED_OPERATOR_IDS||env.EVYD_AUDIENCE_ALLOWED_OPERATORS||'').split(',').map(s=>s.trim()).filter(Boolean);
  if(audienceOps.some(id=>!allowedOperators.has(id)))fail('audience_operator_allowlist');
  const audienceAllowedOperators=new Set(audienceOps);
+ const campExportOpsRaw=String(env.EVYD_CAMPAIGN_EXPORT_ALLOWED_OPERATOR_IDS||'').split(',').map(s=>s.trim()).filter(Boolean);
+ if(campExportOpsRaw.some(id=>!allowedOperators.has(id)))fail('campaign_export_operator_allowlist');
+ const campaignExportAllowedOperators=new Set(campExportOpsRaw.length?campExportOpsRaw:audienceOps);
  const redirects=String(env.EVYD_OAUTH_REDIRECT_URIS||DEFAULT_REDIRECTS).split(',').map(s=>s.trim()).filter(Boolean);
  for(const r of redirects){let u;try{u=new URL(r.replace(/\*$/,'x'))}catch{fail('redirect_allowlist')}if(u.protocol!=='https:'&&!isLocal(u.hostname))fail('redirect_allowlist')}
  const internalReadToken=typeof env.EVYD_INTERNAL_READ_TOKEN==='string'&&env.EVYD_INTERNAL_READ_TOKEN.trim().length>=12?env.EVYD_INTERNAL_READ_TOKEN.trim():null;
@@ -148,6 +153,12 @@ export function gatewayConfig(env){
   // No implicit path in the repository for files containing customer contacts.
   audiencePrivateCsvDir:typeof env.META_PRIVATE_CSV_DIR==='string'&&env.META_PRIVATE_CSV_DIR.trim()
     ?env.META_PRIVATE_CSV_DIR.trim():null,
+  campaignIntelligenceEnabled:env.EVYD_CAMPAIGN_INTELLIGENCE_ENABLED==='1',
+  campaignExportEnabled:env.EVYD_CAMPAIGN_INTELLIGENCE_ENABLED==='1'&&env.EVYD_CAMPAIGN_EXPORT_ENABLED==='1',
+  campaignExportAllowedOperators,
+  campaignExportDir:typeof env.EVYD_CAMPAIGN_EXPORT_DIR==='string'&&env.EVYD_CAMPAIGN_EXPORT_DIR.trim()
+    ?env.EVYD_CAMPAIGN_EXPORT_DIR.trim():null,
+  campaignExportTtlMs:int(env.EVYD_CAMPAIGN_EXPORT_TTL_S,3600,60,86400)*1000,
   gameplayReadSettings,gameplayReadConfigError,
   uiAppsEnabled:env.EVYD_ENABLE_MCP_UI_APPS!=='0',
   strictReadOnlyToken:env.EVYD_STRICT_READONLY_TOKEN==='1',
@@ -180,7 +191,7 @@ export function redirectAllowed(uri,allow){
 
 export function deriveKeys(master){
  const d=info=>Buffer.from(hkdfSync('sha256',master,Buffer.from('evydencia-crm-mcp-gateway'),Buffer.from(info),32));
- return {aead:d('aead-v1'),mac:d('mac-v1'),log:d('log-v1'),bridgeCache:d('bridge-cache-v1'),zapiStore:d('zapi-store-v1'),zapiDiagObs:d('zapi-diag-obs-v1')};
+ return {aead:d('aead-v1'),mac:d('mac-v1'),log:d('log-v1'),bridgeCache:d('bridge-cache-v1'),zapiStore:d('zapi-store-v1'),zapiDiagObs:d('zapi-diag-obs-v1'),campaignCursor:d('campaign-cursor-v1'),campaignExport:d('campaign-export-v1')};
 }
 
 // AAD = token type, so a code can never be replayed as an access token and vice versa.
@@ -237,7 +248,8 @@ export function operatorVerifier(cfg,{fetchFn=fetch,now=()=>Date.now()}={}){
   const canPrint=!cfg.strictReadOnlyToken&&cfg.printserverEnabled&&cfg.printAllowedOperators.has(op);
   const canReady=!cfg.strictReadOnlyToken&&cfg.malotesReadyEnabled&&cfg.printAllowedOperators.has(op)&&abilities.includes('extension:orders-ready-write');
   const canExportAudience=!cfg.strictReadOnlyToken&&cfg.audienceExportEnabled&&cfg.audienceAllowedOperators.has(op);
-  const value=Object.freeze({operatorId:op,upstreamExpiresAt:Number.isFinite(exp)?Math.floor(exp/1000):null,abilities,canReadProposal,canWriteProposal,canPrint,canReady,canExportAudience});
+  const canExportCampaigns=!cfg.strictReadOnlyToken&&cfg.campaignExportEnabled&&cfg.campaignExportAllowedOperators.has(op);
+  const value=Object.freeze({operatorId:op,upstreamExpiresAt:Number.isFinite(exp)?Math.floor(exp/1000):null,abilities,canReadProposal,canWriteProposal,canPrint,canReady,canExportAudience,canExportCampaigns});
   if(cfg.operatorCacheMs>0){
    if(cache.size>=1000)cache.delete(cache.keys().next().value);
    cache.set(k,{value,until:now()+cfg.operatorCacheMs});
@@ -256,20 +268,21 @@ const MSG={
 const esc=s=>String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 
 export function createOAuthServer(cfg,{operators,now=()=>Date.now(),log=()=>{}}){
- const seal=createSealer(cfg.key),{mac,bridgeCache}=deriveKeys(cfg.key),tag=operatorTagger(cfg.key);
+ const seal=createSealer(cfg.key),{mac,bridgeCache,campaignCursor}=deriveKeys(cfg.key),tag=operatorTagger(cfg.key);
  const upstreamGrantHash=up=>createHmac('sha256',bridgeCache).update('grant:'+String(up)).digest('base64url').slice(0,24);
  const scopesSupported=Object.freeze(supportedGatewayScopes(cfg));
  const supportedWriteScopes=scopesSupported.filter(s=>ALL_WRITE_SCOPES.includes(s));
- const eligibleScopesForOperator=(v,reqAudience=false)=>[
+ const eligibleScopesForOperator=(v,{reqAudience=false,reqCampaignsExport=false}={})=>[
   GATEWAY_SCOPE,
   ...(cfg.operatorFullCrm&&!cfg.strictReadOnlyToken&&Boolean(v?.canWriteProposal)?[SCOPE_PROPOSAL_WRITE]:[]),
   ...(cfg.printserverEnabled&&cfg.operatorFullCrm&&!cfg.strictReadOnlyToken&&Boolean(v?.canPrint)?[SCOPE_PRINT_WRITE]:[]),
   ...(cfg.malotesReadyEnabled&&cfg.operatorFullCrm&&!cfg.strictReadOnlyToken&&Boolean(v?.canReady)?[SCOPE_ORDERS_READY_WRITE]:[]),
   ...(cfg.zapiEnabled?[SCOPE_ZAPI_SEND,SCOPE_ZAPI_GROUP]:[]),
-  ...(reqAudience&&cfg.metaAudienceEnabled&&cfg.audienceExportEnabled&&cfg.operatorFullCrm&&!cfg.strictReadOnlyToken&&Boolean(v?.canExportAudience)?[SCOPE_AUDIENCE_EXPORT]:[])
+  ...(reqAudience&&cfg.metaAudienceEnabled&&cfg.audienceExportEnabled&&cfg.operatorFullCrm&&!cfg.strictReadOnlyToken&&Boolean(v?.canExportAudience)?[SCOPE_AUDIENCE_EXPORT]:[]),
+  ...(reqCampaignsExport&&cfg.campaignIntelligenceEnabled&&cfg.campaignExportEnabled&&cfg.operatorFullCrm&&!cfg.strictReadOnlyToken&&Boolean(v?.canExportCampaigns)?[SCOPE_CAMPAIGNS_EXPORT]:[])
  ];
- const computeGrantedScopes=(v,narrowWriteScopes=null,reqAudience=false)=>{
-  const eligible=eligibleScopesForOperator(v,reqAudience);
+ const computeGrantedScopes=(v,narrowWriteScopes=null,opts={})=>{
+  const eligible=eligibleScopesForOperator(v,opts);
   if(Array.isArray(narrowWriteScopes)&&narrowWriteScopes.length>0){
    const allow=new Set([GATEWAY_SCOPE,...narrowWriteScopes]);
    return {scopes:eligible.filter(s=>allow.has(s)),narrow:true};
@@ -340,7 +353,8 @@ export function createOAuthServer(cfg,{operators,now=()=>Date.now(),log=()=>{}})
   const reqWriteScopes=rawReqScopes.filter(s=>supportedWriteScopes.includes(s));
   const sw=reqWriteScopes.length>0&&reqWriteScopes.length<supportedWriteScopes.length?reqWriteScopes:null;
   const reqAudience=rawReqScopes.includes(SCOPE_AUDIENCE_EXPORT);
-  const txn=seal.seal('evt',{cid,ru,st:state,cc, ...(sw?{sw}:{}), ...(reqAudience?{audReq:true}:{}), exp:sec()+600});
+  const reqCampaignsExport=rawReqScopes.includes(SCOPE_CAMPAIGNS_EXPORT);
+  const txn=seal.seal('evt',{cid,ru,st:state,cc, ...(sw?{sw}:{}), ...(reqAudience?{audReq:true}:{}), ...(reqCampaignsExport?{campExpReq:true}:{}), exp:sec()+600});
   return page({txn,ru});
  }
 
@@ -357,7 +371,7 @@ export function createOAuthServer(cfg,{operators,now=()=>Date.now(),log=()=>{}})
    log({evt:'authorize_denied',reason});
    return page({txn,ru:t.ru,error:MSG[reason],status:reason==='crm_unavailable'?503:403});
   }
-  const grant=computeGrantedScopes(v,t.sw||null,Boolean(t.audReq));
+  const grant=computeGrantedScopes(v,t.sw||null,{reqAudience:Boolean(t.audReq),reqCampaignsExport:Boolean(t.campExpReq)});
   const code=seal.seal('evk',{cid:t.cid,ru:t.ru,cc:t.cc,op:v.operatorId,up,uexp:v.upstreamExpiresAt,sc:grant.scopes.join(' '),...(grant.narrow?{sc_narrow:true}:{}),exp:sec()+60,jti:randomBytes(12).toString('base64url')});
   log({evt:'authorize_granted',op:tag(v.operatorId)});
   return redirect(t.ru,{code,state:t.st,iss:cfg.issuer});
@@ -380,7 +394,7 @@ export function createOAuthServer(cfg,{operators,now=()=>Date.now(),log=()=>{}})
   const aexp=Math.min(t+cfg.accessTtl,cap),rexp=Math.min(t+cfg.refreshTtl,cap);
   if(aexp<=t)return oauthErr(400,'invalid_grant');
   const access_token=seal.seal('eva',{cid,op,up,sc:scopeStr,...(narrow?{sc_narrow:true}:{}),aud:cfg.resource,iat:t,exp:aexp});
-  const refresh_token=seal.seal('evr',{cid,op,up,uexp,...(narrow?{sc:scopeStr,sc_narrow:true}:{}),exp:rexp});
+  const refresh_token=seal.seal('evr',{cid,op,up,uexp,sc:scopeStr,...(narrow?{sc_narrow:true}:{}),exp:rexp});
   log({evt:'token_issued',op:tag(op)});
   return json(200,{access_token,token_type:'Bearer',expires_in:aexp-t,refresh_token,scope:scopeStr});
  }
@@ -412,9 +426,11 @@ export function createOAuthServer(cfg,{operators,now=()=>Date.now(),log=()=>{}})
     log({evt:'refresh_denied',reason:MSG[e?.message]?e.message:'invalid'});return oauthErr(400,'invalid_grant');
    }
    if(v.operatorId!==r.op)return oauthErr(400,'invalid_grant');
-   const narrowReq=r.sc_narrow?String(r.sc||'').split(/\s+/).filter(s=>ALL_WRITE_SCOPES.includes(s)):null;
-   const reqAudience=String(r.sc||'').includes(SCOPE_AUDIENCE_EXPORT);
-   const grant=computeGrantedScopes(v,narrowReq,reqAudience);
+   const savedScopes=String(r.sc||'').split(/\s+/).filter(Boolean);
+   const narrowReq=r.sc_narrow?savedScopes.filter(s=>ALL_WRITE_SCOPES.includes(s)):null;
+   const reqAudience=savedScopes.includes(SCOPE_AUDIENCE_EXPORT);
+   const reqCampaignsExport=savedScopes.includes(SCOPE_CAMPAIGNS_EXPORT);
+   const grant=computeGrantedScopes(v,narrowReq,{reqAudience,reqCampaignsExport});
    return issue({cid:c.cid,op:r.op,up:r.up,uexp:v.upstreamExpiresAt,scopeStr:grant.scopes.join(' '),narrow:grant.narrow});
   }
   return oauthErr(400,'unsupported_grant_type');
@@ -437,7 +453,8 @@ export function createOAuthServer(cfg,{operators,now=()=>Date.now(),log=()=>{}})
     else throw new OAuthError(OAuthErrorCode.InsufficientScope,e?.message==='operator_not_authorized'?'operator_not_authorized':'upstream_scope_rejected');
    }
    const reqAudience=sealedScopes.includes(SCOPE_AUDIENCE_EXPORT);
-   const eligible=degraded?[GATEWAY_SCOPE]:eligibleScopesForOperator(v,reqAudience);
+   const reqCampaignsExport=sealedScopes.includes(SCOPE_CAMPAIGNS_EXPORT);
+   const eligible=degraded?[GATEWAY_SCOPE]:eligibleScopesForOperator(v,{reqAudience,reqCampaignsExport});
    const effectiveScopes=a.sc_narrow?sealedScopes.filter(s=>eligible.includes(s)):eligible;
    return {
     token:tok,
@@ -456,7 +473,9 @@ export function createOAuthServer(cfg,{operators,now=()=>Date.now(),log=()=>{}})
      canPrint:!degraded&&Boolean(v?.canPrint),
      canReady:!degraded&&Boolean(v?.canReady),
      canExportAudience:!degraded&&Boolean(v?.canExportAudience),
+     canExportCampaigns:!degraded&&Boolean(v?.canExportCampaigns),
      cacheSecret:bridgeCache,
+     campaignCursorKey:campaignCursor.toString('base64url'),
      degraded
     }
    };
