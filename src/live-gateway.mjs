@@ -21,7 +21,7 @@ import {lookupGameplayWithCustomerLinks} from './gameplay-links.mjs';
 import {paginatePublishedFamilies} from './gameplay-family-inventory.mjs';
 import {MCP_UI_CARD_RESOURCE_URI,MCP_UI_CARD_V1_FALLBACK_URI,OUT_VISUAL_CARD_OBJECT_SCHEMA,UI_CRM_TOOL_NAMES,buildVisualCardPayload,formatVisualCardTextFallback,registerCrmVisualCardUi} from './mcp-ui-cards.mjs';
 import {gatewayConfig,createOAuthServer,operatorVerifier,GATEWAY_SCOPE,SCOPE_PROPOSAL_WRITE,SCOPE_PRINT_WRITE,SCOPE_ORDERS_READY_WRITE,SCOPE_ZAPI_SEND,SCOPE_ZAPI_GROUP,SCOPE_AUDIENCE_EXPORT,supportedGatewayScopes} from './oauth-gateway.mjs';
-import {buildMetaAudienceCsv,assertMetaAudienceUploadReady} from './meta-audience-csv.mjs';
+import {buildMetaAudienceCsv,buildDualMetaAudiencePreview,verifyInclusionExclusionDisjoint,assertMetaAudienceUploadReady,PURCHASE_RULE_ANY_2026,PURCHASE_RULE_NATAL_2026,AUDIENCE_MODE_NON_BUYERS,AUDIENCE_MODE_NATAL_BUYERS_EXCLUSION} from './meta-audience-csv.mjs';
 import {validateMetaCustomerListCsv} from './meta-audience-csv-validator.mjs';
 import {purgeExpiredAudienceExports} from './meta-audience-private-files.mjs';
 import {startMetaAudienceJanitor} from './meta-audience-janitor.mjs';
@@ -374,10 +374,11 @@ function summarizeToolResult(tool,res){
   case 'crm_meta_publico_natal_previa': {
    const c = res.counts || {};
    const supInfo = `supressoes_exclusivas=${c.excluded_suppressed??0}, optouts_marketing_total=${c.identity_groups_with_suppression??0}, sobreposicao_compra_e_optout=${c.identity_groups_buyer_and_suppressed??0}`;
-   return `OK [crm_meta_publico_natal_previa]: snapshot=${res.snapshot_id}, elegiveis=${c.export_rows??0}, compradores_excluidos=${c.excluded_2026_buyer??0}, ${supInfo}, ready=${res.ready_for_export}. Zero dados pessoais exibidos.`;
+   const ruleInfo = `regra=${res.purchase_rule??'ANY_VALID_PURCHASE_2026'}, modo=${res.audience_mode??'nao_compradores'}`;
+   return `OK [crm_meta_publico_natal_previa]: snapshot=${res.snapshot_id}, ${ruleInfo}, elegiveis=${c.export_rows??0}, compradores_excluidos=${c.excluded_2026_buyer??0}, ${supInfo}, ready=${res.ready_for_export}. Zero dados pessoais exibidos.`;
   }
   case 'crm_meta_publico_natal_exportar':
-   return `OK [crm_meta_publico_natal_exportar]: arquivo gerado com sucesso. Linhas=${res.rows}, telefones_unicos=${res.unique_phones}, sha256=${res.sha256}. Arquivo salvo em local privado restrito (expira em ${res.expira_em}). Zero dados pessoais no chat.`;
+   return `OK [crm_meta_publico_natal_exportar]: arquivo gerado com sucesso (${res.purchase_rule??'ANY_VALID_PURCHASE_2026'}/${res.audience_mode??'nao_compradores'}). Linhas=${res.rows}, telefones_unicos=${res.unique_phones}, sha256=${res.sha256}. Arquivo salvo em local privado restrito (expira em ${res.expira_em}). Zero dados pessoais no chat.`;
   case 'crm_renderizar_card_visual':
    return formatVisualCardTextFallback(res);
   case 'crm_previa_proposta_natal':
@@ -401,11 +402,13 @@ const OUT_META_AUDIENCE_PREVIEW=z.looseObject({
  target_year:z.literal(2026),
  snapshot_id:z.string(),
  as_of:z.string(),
- purchase_rule:z.literal('ANY_VALID_PURCHASE_2026'),
+ purchase_rule:z.enum([PURCHASE_RULE_ANY_2026,PURCHASE_RULE_NATAL_2026]),
+ audience_mode:z.enum(['nao_compradores','exclusao_compradores_natal']).optional(),
  coverage:z.looseObject({
   customers_complete:z.boolean(),
   proposals_complete:z.boolean(),
   purchases_2026_complete:z.boolean(),
+  purchases_natal_2026_complete:z.boolean().optional(),
   suppression_complete:z.boolean(),
   marketing_permission_complete:z.boolean(),
   identity_crosscheck_complete:z.boolean()
@@ -429,6 +432,8 @@ const OUT_META_AUDIENCE_PREVIEW=z.looseObject({
   eligible_people:z.number().int().nonnegative(),
   export_rows:z.number().int().nonnegative()
  }),
+ comparativo_regras:z.looseObject({}).nullable().optional(),
+ natal_only_unavailable_reason:z.string().nullable().optional(),
  ready_for_export:z.boolean()
 });
 
@@ -437,6 +442,8 @@ const OUT_META_AUDIENCE_EXPORT=z.looseObject({
  ready:z.boolean(),
  snapshot_id:z.string(),
  as_of:z.string(),
+ purchase_rule:z.enum([PURCHASE_RULE_ANY_2026,PURCHASE_RULE_NATAL_2026]).optional(),
+ audience_mode:z.enum(['nao_compradores','exclusao_compradores_natal']).optional(),
  rows:z.number().int().nonnegative(),
  unique_phones:z.number().int().nonnegative(),
  rows_with_email:z.number().int().nonnegative(),
@@ -445,6 +452,7 @@ const OUT_META_AUDIENCE_EXPORT=z.looseObject({
  delivery_status:z.literal('private_gateway_storage_only'),
  expira_em:z.string(),
  contains_personal_data:z.literal(true),
+ reconciliation:z.looseObject({}).optional(),
  counts:z.record(z.any()).optional()
 });
 
@@ -1579,40 +1587,72 @@ async function liveServer(auth,{cfg,fetchFn,operators,log,zapi,zapiDiag,perf,pri
    const metaAudienceCache=audienceSnapshots;
    const PRIVATE_EXPORTS_DIR=cfg.audiencePrivateCsvDir;
    const operatorKey=String(ex.operatorId)+':'+String(ex.upstreamGrantHash||'');
-   const cacheKey=id=>operatorKey+':'+id;
+   const mapAudienceMode=modo=>modo==='exclusao_compradores_natal'?AUDIENCE_MODE_NATAL_BUYERS_EXCLUSION:AUDIENCE_MODE_NON_BUYERS;
+   const cacheKey=(id,rule=PURCHASE_RULE_ANY_2026,modo='nao_compradores')=>operatorKey+':'+id+':'+rule+':'+modo;
    const CACHE_TTL_MS=5*60*1000;
    const MAX_AUDIENCE_SNAPSHOTS=12;
-   const previewPayload=(item)=>({
+   const previewPayload=(item)=>{
+    const minRequired=item.audienceMode==='exclusao_compradores_natal'?1:100;
+    const isReady=item.result.counts.export_rows>=minRequired && item.result.counts.eligible_people>=minRequired;
+    return {
       source:'CRM_META_AUDIENCE_PREVIEW',
       target_year:2026,
       snapshot_id:item.result.snapshot_id,
       as_of:item.result.as_of,
       purchase_rule:item.result.purchase_rule,
+      audience_mode:item.audienceMode,
       coverage:item.coverage,
       source_counts:item.coverage.source_counts,
       counts:item.result.counts,
+      comparativo_regras:item.dualComparison||null,
+      natal_only_unavailable_reason:item.natalUnavailableReason??null,
+      coordinated_companion_cached:Boolean(item.coordinatedCompanionCached),
       source_quality:item.coverage.origin_quality||{},
       query_telemetry:item.queryTelemetry||{sql_count:null,sql_ms:null},
-      ready_for_export:item.result.counts.export_rows>=100 && item.result.counts.eligible_people>=100,
-      next_action:item.result.counts.export_rows>=100 && item.result.counts.eligible_people>=100
-       ?'Peça explicitamente para exportar o snapshot_id da prévia; o MCP reconferirá a lista.'
+      ready_for_export:isReady,
+      next_action:isReady
+       ?'Peça explicitamente para exportar o snapshot_id, regra_compra e modo_publico da prévia dentro de 5 min; o MCP reconferirá a lista.'
        :'Lista ainda insuficiente; confira contagens, telefones inválidos e exclusões antes de solicitar exportação.',
-   });
+    };
+   };
+
+   const storeCacheEntry=(key,entry)=>{
+    while(metaAudienceCache.size>=MAX_AUDIENCE_SNAPSHOTS){
+     metaAudienceCache.delete(metaAudienceCache.keys().next().value);
+    }
+    metaAudienceCache.set(key,entry);
+    const cleanup=setTimeout(()=>{
+     if(metaAudienceCache.get(key)===entry)metaAudienceCache.delete(key);
+    },CACHE_TTL_MS+1000);
+    cleanup.unref?.();
+   };
 
    reg('crm_meta_publico_natal_previa','Prévia analítica do público Meta Ads Natal 2026 (sem PII)',
-    'Consulta clientes do CRM e propostas Natal 2026, excluindo compradores de 2026 de qualquer produto, supressões e opt-outs. Retorna SOMENTE contadores agregados, integridade e cobertura, sem nenhum dado pessoal.',
-    z.object({forcar_atualizacao:z.boolean().default(false)}),
-    OUT_META_AUDIENCE_PREVIEW,async({forcar_atualizacao})=>{
+    'Consulta clientes do CRM e propostas Natal 2026. Preserva regra_compra="ANY_VALID_PURCHASE_2026" como padrão sem consultas extras; suporta explicitamente regra_compra="ANY_VALID_NATAL_PURCHASE_2026" e modo_publico="nao_compradores"|"exclusao_compradores_natal" com sessão coordenada e comparativo duplo no mesmo snapshot. Retorna SOMENTE contadores agregados e cobertura, sem dados pessoais.',
+    z.object({
+     forcar_atualizacao:z.boolean().default(false),
+     regra_compra:z.enum([PURCHASE_RULE_ANY_2026,PURCHASE_RULE_NATAL_2026]).default(PURCHASE_RULE_ANY_2026),
+     modo_publico:z.enum(['nao_compradores','exclusao_compradores_natal']).default('nao_compradores'),
+     incluir_comparativo_duplo:z.boolean().optional()
+    }),
+    OUT_META_AUDIENCE_PREVIEW,async({forcar_atualizacao,regra_compra,modo_publico,incluir_comparativo_duplo})=>{
+     if(modo_publico==='exclusao_compradores_natal'&&regra_compra!==PURCHASE_RULE_NATAL_2026){
+      throw Error('crm_meta_audience_exclusion_requires_natal_rule');
+     }
+     const wantDual=incluir_comparativo_duplo ?? (regra_compra===PURCHASE_RULE_NATAL_2026);
+     const needNatalEnrichment=regra_compra===PURCHASE_RULE_NATAL_2026 || wantDual;
      const nowMs=Date.now();
-     // A repeated click within 45 s uses the same labeled as_of; the export
-     // ALWAYS reads a fresh CRM snapshot before writing the CSV.
+     // A repeated click within 45 s uses the same labeled as_of + exact rule/mode;
+     // the export ALWAYS reads a fresh CRM snapshot before writing the CSV.
      if(!forcar_atualizacao){
       for(const item of metaAudienceCache.values()){
-       if(item.operatorKey===operatorKey && item.expiresAt>nowMs
-          && nowMs-item.createdAt<45_000) return previewPayload(item);
+       if(item.operatorKey===operatorKey && item.purchaseRule===regra_compra
+          && item.audienceMode===modo_publico && item.expiresAt>nowMs
+          && nowMs-item.createdAt<45_000
+          && (!wantDual || item.dualComparison!==null)) return previewPayload(item);
       }
      }
-     const raw=await direct.metaAudienceRead({fresh:true});
+     const raw=await direct.metaAudienceRead({fresh:true,include_natal_only:needNatalEnrichment});
      if(raw?.available===false){
       const known=new Set(['legal_basis_not_verified','meta_audience_suppression_hash_mismatch',
        'paid_2026_orders_missing_referential_integrity','order_without_customer_relation',
@@ -1621,35 +1661,93 @@ async function liveServer(auth,{cfg,fetchFn,operators,log,zapi,zapiDiag,perf,pri
       throw Error('crm_meta_audience_'+(known.has(raw.reason)?raw.reason:'source_unavailable'));
      }
      if(!Array.isArray(raw?.records)||!raw?.coverage?.snapshot_id)throw Error('crm_meta_audience_incomplete_source');
-     const result=buildMetaAudienceCsv({records:raw.records,coverage:raw.coverage});
-     // At most 12 snapshots and one per operator; never retain stale PII.
-     for(const [key,item] of metaAudienceCache){
-      if(item.expiresAt<=nowMs||item.operatorKey===operatorKey)metaAudienceCache.delete(key);
+
+     // Correction 5.2 & 5.3: If Natal-only is requested explicitly and coverage is
+     // incomplete/unavailable, fail closed on Natal-only; if legacy rule was
+     // requested with optional dual comparison, preserve legacy preview cleanly.
+     const natalAvailable=raw.coverage.purchases_natal_2026_complete===true;
+     const natalUnavailableReason=natalAvailable?null:(raw.coverage.natal_2026_unavailable_reason||'natal_2026_coverage_incomplete');
+     if(regra_compra===PURCHASE_RULE_NATAL_2026 && !natalAvailable){
+      throw Error('crm_meta_audience_natal_only_coverage_unavailable');
      }
-     while(metaAudienceCache.size>=MAX_AUDIENCE_SNAPSHOTS){
-      metaAudienceCache.delete(metaAudienceCache.keys().next().value);
+
+     const internalMode=mapAudienceMode(modo_publico);
+     let dual=null;
+     let result;
+     if(wantDual && natalAvailable){
+      dual=buildDualMetaAudiencePreview({records:raw.records,coverage:raw.coverage});
+      result=regra_compra===PURCHASE_RULE_ANY_2026
+       ?dual.broad_2026
+       :(modo_publico==='exclusao_compradores_natal'?dual.natal_buyers_exclusion:dual.natal_only_2026);
+     } else {
+      result=buildMetaAudienceCsv({
+       records:raw.records,coverage:raw.coverage,
+       purchaseRule:regra_compra,audienceMode:internalMode
+      });
      }
-     const key=cacheKey(result.snapshot_id);
-     const item={operatorKey,result,coverage:raw.coverage,
-       queryTelemetry:raw.audience_query_telemetry||null,
-       createdAt:nowMs,expiresAt:nowMs+CACHE_TTL_MS};
-     metaAudienceCache.set(key,item);
-     const cleanup=setTimeout(()=>{
-       if(metaAudienceCache.get(key)===item)metaAudienceCache.delete(key);
-     },CACHE_TTL_MS+1000);
-     cleanup.unref?.();
+
+     // Clear expired entries and prior entries for the same operator/rule/mode
+     for(const [k,it] of metaAudienceCache){
+      if(it.expiresAt<=nowMs||(it.operatorKey===operatorKey&&it.purchaseRule===regra_compra&&it.audienceMode===modo_publico)){
+       metaAudienceCache.delete(k);
+      }
+     }
+
+     // Correction 5.5: In a Natal-only preview, cache BOTH inclusion and
+     // complementary exclusion derived from this EXACT SAME snapshot_id so
+     // coordinated exports share verified disjoint hashes within the 5m TTL.
+     let coordinatedCompanionCached=false;
+     if(dual && regra_compra===PURCHASE_RULE_NATAL_2026){
+      const companionMode=modo_publico==='exclusao_compradores_natal'?'nao_compradores':'exclusao_compradores_natal';
+      const companionResult=companionMode==='exclusao_compradores_natal'?dual.natal_buyers_exclusion:dual.natal_only_2026;
+      for(const [k,it] of metaAudienceCache){
+       if(it.operatorKey===operatorKey&&it.purchaseRule===PURCHASE_RULE_NATAL_2026&&it.audienceMode===companionMode){
+        metaAudienceCache.delete(k);
+       }
+      }
+      const compKey=cacheKey(companionResult.snapshot_id,PURCHASE_RULE_NATAL_2026,companionMode);
+      storeCacheEntry(compKey,{
+       operatorKey,purchaseRule:PURCHASE_RULE_NATAL_2026,audienceMode:companionMode,
+       result:companionResult,dualComparison:dual.comparison,natalUnavailableReason:null,
+       coordinatedCompanionCached:true,companionSha256:result.sha256,
+       coverage:raw.coverage,queryTelemetry:raw.audience_query_telemetry||null,
+       createdAt:nowMs,expiresAt:nowMs+CACHE_TTL_MS
+      });
+      coordinatedCompanionCached=true;
+     }
+
+     const key=cacheKey(result.snapshot_id,regra_compra,modo_publico);
+     const companionSha256=dual&&regra_compra===PURCHASE_RULE_NATAL_2026
+      ?(modo_publico==='exclusao_compradores_natal'?dual.natal_only_2026.sha256:dual.natal_buyers_exclusion.sha256)
+      :null;
+     const item={
+      operatorKey,purchaseRule:regra_compra,audienceMode:modo_publico,
+      result,dualComparison:dual?dual.comparison:null,natalUnavailableReason,
+      coordinatedCompanionCached,companionSha256,
+      coverage:raw.coverage,queryTelemetry:raw.audience_query_telemetry||null,
+      createdAt:nowMs,expiresAt:nowMs+CACHE_TTL_MS
+     };
+     storeCacheEntry(key,item);
      return previewPayload(item);
     },READ,{requiredScopes:[GATEWAY_SCOPE]});
 
    reg('crm_meta_publico_natal_exportar','Exportar público Meta Ads Natal 2026 em CSV privado',
-    'Gera CSV privado mediante consentimento explícito do gestor e escopo crm.audience.export. Retorna contagens/arquivo_id, mas NÃO disponibiliza download pelo ChatGPT; o transporte autenticado ainda não existe. Nunca envie a lista à Meta automaticamente.',
-    z.object({confirmado_pelo_operador:z.boolean(),snapshot_id:z.string().min(16).max(100)}),
-    OUT_META_AUDIENCE_EXPORT,async({confirmado_pelo_operador,snapshot_id})=>{
+    'Gera CSV privado mediante consentimento explícito do gestor e escopo crm.audience.export, vinculado exatamente a snapshot_id + regra_compra + modo_publico da prévia (TTL 5 min) com revalidação obrigatória de último segundo. Retorna contagens/arquivo_id, sem download pelo ChatGPT. Nunca envia à Meta automaticamente.',
+    z.object({
+     confirmado_pelo_operador:z.boolean(),
+     snapshot_id:z.string().min(16).max(100),
+     regra_compra:z.enum([PURCHASE_RULE_ANY_2026,PURCHASE_RULE_NATAL_2026]).default(PURCHASE_RULE_ANY_2026),
+     modo_publico:z.enum(['nao_compradores','exclusao_compradores_natal']).default('nao_compradores')
+    }),
+    OUT_META_AUDIENCE_EXPORT,async({confirmado_pelo_operador,snapshot_id,regra_compra,modo_publico})=>{
      if(!grantedScopes.has(SCOPE_AUDIENCE_EXPORT)||!ex.canExportAudience)throw Error('insufficient_operator_export_scope');
      if(confirmado_pelo_operador!==true)throw Error('operator_confirmation_required');
+     if(modo_publico==='exclusao_compradores_natal'&&regra_compra!==PURCHASE_RULE_NATAL_2026){
+      throw Error('crm_meta_audience_exclusion_requires_natal_rule');
+     }
 
      if(!snapshot_id)throw Error('crm_meta_audience_preview_required');
-     const key=cacheKey(snapshot_id);
+     const key=cacheKey(snapshot_id,regra_compra,modo_publico);
      const item=metaAudienceCache.get(key);
      if(!item||item.operatorKey!==operatorKey||item.expiresAt<Date.now()){
       metaAudienceCache.delete(key);
@@ -1660,18 +1758,50 @@ async function liveServer(auth,{cfg,fetchFn,operators,log,zapi,zapiDiag,perf,pri
      }
 
      const {result}=item;
+     const internalMode=mapAudienceMode(modo_publico);
+     const minRows=modo_publico==='exclusao_compradores_natal'?1:100;
+     const needNatal=regra_compra===PURCHASE_RULE_NATAL_2026;
      // Mandatory last-second revalidation: a buyer/opt-out may have appeared
      // after preview. Never export an obsolete list without operator review.
-     const freshRaw=await direct.metaAudienceRead({fresh:true});
+     const freshRaw=await direct.metaAudienceRead({fresh:true,include_natal_only:needNatal});
      if(freshRaw?.available===false||!Array.isArray(freshRaw?.records))
        throw Error('crm_meta_audience_source_unavailable');
-     const freshResult=buildMetaAudienceCsv({records:freshRaw.records,coverage:freshRaw.coverage});
+     if(needNatal && freshRaw.coverage?.purchases_natal_2026_complete!==true){
+      metaAudienceCache.delete(key);
+      throw Error('crm_meta_audience_natal_only_coverage_unavailable');
+     }
+     const freshResult=buildMetaAudienceCsv({
+      records:freshRaw.records,coverage:freshRaw.coverage,
+      purchaseRule:regra_compra,audienceMode:internalMode
+     });
      if(freshResult.sha256!==result.sha256){
       metaAudienceCache.delete(key);
       throw Error('crm_meta_audience_snapshot_changed_review_again');
      }
-     assertMetaAudienceUploadReady(freshResult,{minRows:100});
-     const validated=validateMetaCustomerListCsv(freshResult.csv,{minRows:100});
+     // Correction 5.5: On Natal-only exports, ALSO verify zero phone intersection
+     // against the companion population rebuilt on this exact fresh CRM snapshot.
+     let reconciliation=undefined;
+     if(needNatal){
+      const companionInternal=modo_publico==='exclusao_compradores_natal'
+       ?AUDIENCE_MODE_NON_BUYERS:AUDIENCE_MODE_NATAL_BUYERS_EXCLUSION;
+      const freshCompanion=buildMetaAudienceCsv({
+       records:freshRaw.records,coverage:freshRaw.coverage,
+       purchaseRule:PURCHASE_RULE_NATAL_2026,audienceMode:companionInternal
+      });
+      const incRes=internalMode===AUDIENCE_MODE_NON_BUYERS?freshResult:freshCompanion;
+      const excRes=internalMode===AUDIENCE_MODE_NATAL_BUYERS_EXCLUSION?freshResult:freshCompanion;
+      const disjoint=verifyInclusionExclusionDisjoint(incRes,excRes);
+      reconciliation={
+       preview_snapshot_id:result.snapshot_id,
+       revalidated_snapshot_id:freshResult.snapshot_id,
+       population_sha256_identical_to_preview:true,
+       companion_sha256_matches_preview:item.companionSha256?freshCompanion.sha256===item.companionSha256:null,
+       inclusion_exclusion_phone_intersection:disjoint.intersection_count,
+       disjoint_verified:disjoint.disjoint_verified,
+      };
+     }
+     assertMetaAudienceUploadReady(freshResult,{minRows});
+     const validated=validateMetaCustomerListCsv(freshResult.csv,{minRows});
 
      await mkdir(PRIVATE_EXPORTS_DIR,{recursive:true,mode:0o700});
      // Never write PII beneath the Git checkout, even if .gitignore hides CSVs
@@ -1692,7 +1822,7 @@ async function liveServer(auth,{cfg,fetchFn,operators,log,zapi,zapiDiag,perf,pri
      const fd=await open(filePath,'wx',0o600);
      try {await fd.writeFile(freshResult.csv,{encoding:'utf8'});}
      finally {await fd.close();}
-     metaAudienceCache.delete(key); // release all CSV PII from snapshot cache
+     metaAudienceCache.delete(key); // release exported mode's CSV PII while keeping companion mode inside 5m TTL
      // Short-lived best-effort cleanup, plus operator maintenance on restart.
      const cleanup=setTimeout(()=>{unlink(filePath).catch(()=>{});},3600*1000);
      cleanup.unref?.();
@@ -1702,6 +1832,8 @@ async function liveServer(auth,{cfg,fetchFn,operators,log,zapi,zapiDiag,perf,pri
       ready:true,
       snapshot_id:result.snapshot_id,
       as_of:result.as_of,
+      purchase_rule:result.purchase_rule,
+      audience_mode:modo_publico,
       rows:validated.rows,
       unique_phones:validated.unique_phones,
       rows_with_email:validated.rows_with_email,
@@ -1713,6 +1845,7 @@ async function liveServer(auth,{cfg,fetchFn,operators,log,zapi,zapiDiag,perf,pri
       // A filesystem path is NOT a downloadable URL in ChatGPT.
       expira_em:new Date(Date.now()+3600*1000).toISOString(),
       contains_personal_data:true,
+      ...(reconciliation?{reconciliation}:{}),
       counts:result.counts
      };
     },WRITE_IDEMPOTENT,{requiredScopes:[GATEWAY_SCOPE,SCOPE_AUDIENCE_EXPORT]});
