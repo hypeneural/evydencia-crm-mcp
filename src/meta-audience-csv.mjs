@@ -17,6 +17,7 @@ export const SUPPORTED_PURCHASE_RULES = Object.freeze([PURCHASE_RULE_ANY_2026, P
 export const AUDIENCE_MODE_NON_BUYERS = 'non_buyers';
 export const AUDIENCE_MODE_NATAL_BUYERS_EXCLUSION = 'natal_buyers_exclusion';
 export const SUPPORTED_AUDIENCE_MODES = Object.freeze([AUDIENCE_MODE_NON_BUYERS, AUDIENCE_MODE_NATAL_BUYERS_EXCLUSION]);
+export const META_AUDIENCE_RELEASE_TAG = 'meta-natal-only-isolated-20261209-v2';
 
 export function normalizePhone(raw) {
   if (typeof raw !== 'string' || raw.length > 40) return null;
@@ -125,6 +126,12 @@ export function buildMetaAudienceCsv({records, coverage, purchaseRule, audienceM
     excluded_non_natal_buyer:0,
     other_2026_product_buyers_reeligible:0,
     excluded_suppressed:0,
+    excluded_suppressed_by_reason:{
+      purchase_completed_auto:0,
+      opt_out:0,
+      manual:0,
+      other:0,
+    },
     // Overlap counters are diagnostic: the exclusion precedence below means
     // excluded_suppressed may be zero even when suppressed buyers exist.
     identity_groups_with_buyer:0,
@@ -181,6 +188,9 @@ export function buildMetaAudienceCsv({records, coverage, purchaseRule, audienceM
     else if (phone === null) counts.input_invalid_phone++;
     const optOutSuppressed = typeof r.opt_out_suppressed === 'boolean' ? r.opt_out_suppressed : r.suppressed;
     const exclusionAllowed = typeof r.exclusion_allowed === 'boolean' ? r.exclusion_allowed : r.marketing_allowed;
+    const suppressionReasons = Array.isArray(r.suppression_reasons)
+      ? r.suppression_reasons.filter(x => typeof x === 'string')
+      : [];
     normalized.push({
       source:r.source,source_id:r.source_id,
       phone,email:normalizeEmail(r.email),name:normalizeName(r.name),
@@ -188,6 +198,7 @@ export function buildMetaAudienceCsv({records, coverage, purchaseRule, audienceM
       bought_natal_2026:typeof r.bought_natal_2026==='boolean'?r.bought_natal_2026:false,
       suppressed:r.suppressed,
       opt_out_suppressed:optOutSuppressed,
+      suppression_reasons:suppressionReasons,
       marketing_allowed:r.marketing_allowed,
       exclusion_allowed:exclusionAllowed,
       identity_status:effectiveIdentityStatus,
@@ -261,7 +272,24 @@ export function buildMetaAudienceCsv({records, coverage, purchaseRule, audienceM
         if(anyNatalBuyer)counts.excluded_natal_2026_buyer++;
         continue;
       }
-      if(anySuppression){counts.excluded_suppressed++;continue;}
+      if(anySuppression){
+        counts.excluded_suppressed++;
+        const reasonSet = new Set();
+        for (const e of entries) {
+          for (const reason of (e.suppression_reasons || [])) {
+            if (reason === 'purchase_completed_auto' || reason === 'opt_out' || reason === 'manual') {
+              reasonSet.add(reason);
+            } else {
+              reasonSet.add('other');
+            }
+          }
+        }
+        if (reasonSet.size === 0) reasonSet.add('other');
+        for (const reason of reasonSet) {
+          counts.excluded_suppressed_by_reason[reason]++;
+        }
+        continue;
+      }
       if(entries.some(r=>!r.marketing_allowed)){counts.excluded_no_marketing_permission++;continue;}
       if(entries.some(r=>r.identity_status!=='verified')){counts.excluded_ambiguous_or_unknown++;continue;}
       const ids=new Set(entries.filter(r=>r.source==='customer').map(r=>r.source_id));
@@ -393,6 +421,7 @@ export function buildDualMetaAudiencePreview({records, coverage} = {}) {
       valid_natal_2026_buyers_excluded: nc.excluded_natal_2026_buyer,
       other_2026_product_buyers_reeligible: nc.other_2026_product_buyers_reeligible,
       suppressions_excluded_natal_only: nc.excluded_suppressed,
+      suppressions_excluded_by_reason_natal_only: nc.excluded_suppressed_by_reason,
       suppressions_total_groups: nc.identity_groups_with_suppression,
       ambiguous_excluded_natal_only: nc.excluded_ambiguous_or_unknown,
       conflicting_identities_excluded_natal_only: nc.excluded_conflicting_customer_ids,

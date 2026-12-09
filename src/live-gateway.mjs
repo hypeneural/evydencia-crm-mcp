@@ -6,7 +6,7 @@
 import {McpServer,createMcpHandler,fromJsonSchema,requireBearerAuth,getOAuthProtectedResourceMetadataUrl,oauthMetadataResponse,validateHostHeader} from '@modelcontextprotocol/server';
 import * as z from 'zod/v4';
 import {execFileSync} from 'node:child_process';
-import {randomUUID,randomBytes} from 'node:crypto';
+import {randomUUID,randomBytes,createHash} from 'node:crypto';
 import {dirname,resolve,isAbsolute,relative} from 'node:path';
 import {Readable} from 'node:stream';
 import {fileURLToPath} from 'node:url';
@@ -21,11 +21,12 @@ import {lookupGameplayWithCustomerLinks} from './gameplay-links.mjs';
 import {paginatePublishedFamilies} from './gameplay-family-inventory.mjs';
 import {MCP_UI_CARD_RESOURCE_URI,MCP_UI_CARD_V1_FALLBACK_URI,OUT_VISUAL_CARD_OBJECT_SCHEMA,UI_CRM_TOOL_NAMES,buildVisualCardPayload,formatVisualCardTextFallback,registerCrmVisualCardUi} from './mcp-ui-cards.mjs';
 import {gatewayConfig,createOAuthServer,operatorVerifier,GATEWAY_SCOPE,SCOPE_PROPOSAL_WRITE,SCOPE_PRINT_WRITE,SCOPE_ORDERS_READY_WRITE,SCOPE_ZAPI_SEND,SCOPE_ZAPI_GROUP,SCOPE_AUDIENCE_EXPORT,supportedGatewayScopes} from './oauth-gateway.mjs';
-import {buildMetaAudienceCsv,buildDualMetaAudiencePreview,verifyInclusionExclusionDisjoint,assertMetaAudienceUploadReady,PURCHASE_RULE_ANY_2026,PURCHASE_RULE_NATAL_2026,AUDIENCE_MODE_NON_BUYERS,AUDIENCE_MODE_NATAL_BUYERS_EXCLUSION} from './meta-audience-csv.mjs';
+import {buildMetaAudienceCsv,buildDualMetaAudiencePreview,verifyInclusionExclusionDisjoint,assertMetaAudienceUploadReady,PURCHASE_RULE_ANY_2026,PURCHASE_RULE_NATAL_2026,AUDIENCE_MODE_NON_BUYERS,AUDIENCE_MODE_NATAL_BUYERS_EXCLUSION,META_AUDIENCE_RELEASE_TAG} from './meta-audience-csv.mjs';
 import {validateMetaCustomerListCsv} from './meta-audience-csv-validator.mjs';
 import {purgeExpiredAudienceExports} from './meta-audience-private-files.mjs';
 import {startMetaAudienceJanitor} from './meta-audience-janitor.mjs';
 import {mkdir,open,unlink,realpath} from 'node:fs/promises';
+import {readFileSync} from 'node:fs';
 import {printserverConfig,printserverClient} from './printserver-client.mjs';
 import {renderCanonicalCrmLabel} from './crm-label-render.mjs';
 import {readyForPickupClient} from './malotes-ready-client.mjs';
@@ -397,6 +398,24 @@ function summarizeToolResult(tool,res){
  }
 }
 
+const META_AUDIENCE_RELEASE_IDENTITY=(()=>{
+ const fileHashPrefix=rel=>{
+  try{return createHash('sha256').update(readFileSync(resolve(REPO_ROOT,rel))).digest('hex').slice(0,12);}
+  catch{return 'unavailable';}
+ };
+ return Object.freeze({
+  release_tag:META_AUDIENCE_RELEASE_TAG,
+  rules_supported:[PURCHASE_RULE_ANY_2026,PURCHASE_RULE_NATAL_2026],
+  coordinated_revalidation_strict:true,
+  suppression_reason_breakdown:true,
+  file_integrity_sha256_prefix:Object.freeze({
+   meta_audience_csv_mjs:fileHashPrefix('src/meta-audience-csv.mjs'),
+   crm_meta_audience_read_php:fileHashPrefix('scripts/crm-meta-audience-read.php'),
+   crm_meta_audience_purchase_classifier_php:fileHashPrefix('scripts/crm-meta-audience-purchase-classifier.php'),
+  }),
+ });
+})();
+
 const OUT_META_AUDIENCE_PREVIEW=z.looseObject({
  source:z.literal('CRM_META_AUDIENCE_PREVIEW'),
  target_year:z.literal(2026),
@@ -434,6 +453,7 @@ const OUT_META_AUDIENCE_PREVIEW=z.looseObject({
  }),
  comparativo_regras:z.looseObject({}).nullable().optional(),
  natal_only_unavailable_reason:z.string().nullable().optional(),
+ release_identity:z.looseObject({}).optional(),
  ready_for_export:z.boolean()
 });
 
@@ -452,6 +472,7 @@ const OUT_META_AUDIENCE_EXPORT=z.looseObject({
  delivery_status:z.literal('private_gateway_storage_only'),
  expira_em:z.string(),
  contains_personal_data:z.literal(true),
+ release_identity:z.looseObject({}).optional(),
  reconciliation:z.looseObject({}).optional(),
  counts:z.record(z.any()).optional()
 });
@@ -1034,6 +1055,7 @@ async function liveServer(auth,{cfg,fetchFn,operators,log,zapi,zapiDiag,perf,pri
    audience_export_scope_granted:grantedScopes.has(SCOPE_AUDIENCE_EXPORT),
    audience_export_tool_enabled:Boolean(cfg.audienceExportEnabled&&ex.canExportAudience&&grantedScopes.has(SCOPE_AUDIENCE_EXPORT))
   },
+  ...(cfg.metaAudienceEnabled?{meta_audience_release:META_AUDIENCE_RELEASE_IDENTITY}:{}),
   ...(verificar_gameplay?{gameplay_private_probe:await probeGameplayPrivateAccess(gameplay)}:{})
  }));
  if(gameplay){
@@ -1607,6 +1629,7 @@ async function liveServer(auth,{cfg,fetchFn,operators,log,zapi,zapiDiag,perf,pri
       comparativo_regras:item.dualComparison||null,
       natal_only_unavailable_reason:item.natalUnavailableReason??null,
       coordinated_companion_cached:Boolean(item.coordinatedCompanionCached),
+      release_identity:META_AUDIENCE_RELEASE_IDENTITY,
       source_quality:item.coverage.origin_quality||{},
       query_telemetry:item.queryTelemetry||{sql_count:null,sql_ms:null},
       ready_for_export:isReady,
@@ -1774,30 +1797,41 @@ async function liveServer(auth,{cfg,fetchFn,operators,log,zapi,zapiDiag,perf,pri
       records:freshRaw.records,coverage:freshRaw.coverage,
       purchaseRule:regra_compra,audienceMode:internalMode
      });
+     const companionMode=modo_publico==='exclusao_compradores_natal'?'nao_compradores':'exclusao_compradores_natal';
+     const companionKey=cacheKey(snapshot_id,PURCHASE_RULE_NATAL_2026,companionMode);
      if(freshResult.sha256!==result.sha256){
       metaAudienceCache.delete(key);
+      if(needNatal)metaAudienceCache.delete(companionKey);
       throw Error('crm_meta_audience_snapshot_changed_review_again');
      }
-     // Correction 5.5: On Natal-only exports, ALSO verify zero phone intersection
-     // against the companion population rebuilt on this exact fresh CRM snapshot.
+     // Phase 6 / Correction 3A: Strict coordinated revalidation. If the companion
+     // population drifted since preview, invalidate BOTH coordinated cache entries
+     // and fail closed so an inconsistent inclusion/exclusion pair is NEVER exported.
      let reconciliation=undefined;
      if(needNatal){
-      const companionInternal=modo_publico==='exclusao_compradores_natal'
-       ?AUDIENCE_MODE_NON_BUYERS:AUDIENCE_MODE_NATAL_BUYERS_EXCLUSION;
+      const revalidatedAt=new Date().toISOString();
+      const companionInternal=mapAudienceMode(companionMode);
       const freshCompanion=buildMetaAudienceCsv({
        records:freshRaw.records,coverage:freshRaw.coverage,
        purchaseRule:PURCHASE_RULE_NATAL_2026,audienceMode:companionInternal
       });
+      if(item.companionSha256 && freshCompanion.sha256!==item.companionSha256){
+       metaAudienceCache.delete(key);
+       metaAudienceCache.delete(companionKey);
+       throw Error('crm_meta_audience_coordinated_companion_changed_review_again');
+      }
       const incRes=internalMode===AUDIENCE_MODE_NON_BUYERS?freshResult:freshCompanion;
       const excRes=internalMode===AUDIENCE_MODE_NATAL_BUYERS_EXCLUSION?freshResult:freshCompanion;
       const disjoint=verifyInclusionExclusionDisjoint(incRes,excRes);
       reconciliation={
        preview_snapshot_id:result.snapshot_id,
        revalidated_snapshot_id:freshResult.snapshot_id,
+       revalidated_at:revalidatedAt,
        population_sha256_identical_to_preview:true,
-       companion_sha256_matches_preview:item.companionSha256?freshCompanion.sha256===item.companionSha256:null,
+       companion_sha256_matches_preview:item.companionSha256?true:null,
        inclusion_exclusion_phone_intersection:disjoint.intersection_count,
        disjoint_verified:disjoint.disjoint_verified,
+       disjoint_alone_not_full_eligibility_proof:true,
       };
      }
      assertMetaAudienceUploadReady(freshResult,{minRows});
@@ -1845,6 +1879,7 @@ async function liveServer(auth,{cfg,fetchFn,operators,log,zapi,zapiDiag,perf,pri
       // A filesystem path is NOT a downloadable URL in ChatGPT.
       expira_em:new Date(Date.now()+3600*1000).toISOString(),
       contains_personal_data:true,
+      release_identity:META_AUDIENCE_RELEASE_IDENTITY,
       ...(reconciliation?{reconciliation}:{}),
       counts:result.counts
      };

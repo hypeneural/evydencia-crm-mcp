@@ -190,6 +190,56 @@ try {
                 true
             );
     };
+    $classifySuppressionRuleReason = static function ($rule) use ($isAutomaticNatalPurchaseRule): string {
+        if ($isAutomaticNatalPurchaseRule($rule)) {
+            return 'purchase_completed_auto';
+        }
+        $code = strtolower((string) ($rule->reason_code ?? ''));
+        if (in_array($code, ['marketing_opt_out', 'channel_opt_out', 'not_interested'], true)) {
+            return 'opt_out';
+        }
+        if ($code === 'manual') {
+            return 'manual';
+        }
+        return 'other';
+    };
+    $suppressionRulesByReason = [
+        'purchase_completed_auto' => 0,
+        'opt_out' => 0,
+        'manual' => 0,
+        'other' => 0,
+    ];
+    foreach ($suppressionRows as $rule) {
+        $bucket = $classifySuppressionRuleReason($rule);
+        $suppressionRulesByReason[$bucket]++;
+    }
+    $collectSuppressionReasons = static function (?string $phone, ?int $customerId = null)
+        use ($hasher, $suppressionEvaluator, $rulesByHash, $rulesByCustomer, $at, $classifySuppressionRuleReason): array {
+        if ($phone === null && $customerId === null) return [];
+        $hash = $phone !== null ? $hasher->hash($phone) : '';
+        $context = \App\Services\CommunicationSuppression\Data\CommunicationContext::create(
+            phoneE164: $phone ?? '+550000000000',
+            phoneLookupHash: $hash,
+            customerId: $customerId,
+            channel: 'whatsapp', communicationClass: 'marketing',
+            scopeType: 'season', scopeKey: 'natal:2026', evaluatedAt: $at
+        );
+        $matches = array_merge($rulesByHash[$hash] ?? [], $rulesByCustomer[$customerId] ?? []);
+        if ($matches === []) return [];
+        $decision = $suppressionEvaluator->evaluateRules($matches, $context);
+        if (!is_bool($decision->allowed)) throw new \RuntimeException('suppression_decision_unavailable');
+        if ($decision->allowed) return [];
+        $reasons = [];
+        foreach ($matches as $rule) {
+            $single = $suppressionEvaluator->evaluateRules([$rule], $context);
+            if ($single->allowed === false) {
+                $reasons[$classifySuppressionRuleReason($rule)] = true;
+            }
+        }
+        $out = array_keys($reasons);
+        sort($out);
+        return $out;
+    };
     $isHumanOptOutSuppressed = static function (?string $phone, ?int $customerId = null)
         use ($hasher, $suppressionEvaluator, $rulesByHash, $rulesByCustomer, $at, $isAutomaticNatalPurchaseRule): bool {
         if ($phone === null && $customerId === null) return false;
@@ -504,14 +554,19 @@ try {
             $isNatalBuyer = isset($natalBuyerCustomerIds[$cId]);
             $natalPurchaseAmbiguous = isset($natalAmbiguousCustomerIds[$cId]);
             $customerOptOutSuppressed = $isHumanOptOutSuppressed(null, $cId);
+            $customerReasons = $collectSuppressionReasons(null, $cId);
             foreach ($phones as $p) {
-                if ($isHumanOptOutSuppressed($p, $cId)) { $customerOptOutSuppressed = true; break; }
+                if ($isHumanOptOutSuppressed($p, $cId)) { $customerOptOutSuppressed = true; }
+                $customerReasons = array_merge($customerReasons, $collectSuppressionReasons($p, $cId));
             }
+            $customerReasons = array_values(array_unique($customerReasons));
+            sort($customerReasons);
             $baseRecord['bought_natal_2026'] = $isNatalBuyer;
             $baseRecord['natal_purchase_check_status'] = $natalPurchaseAmbiguous ? 'unavailable' : 'verified';
             $baseRecord['natal_identity_status'] = $natalPurchaseAmbiguous ? 'ambiguous' : 'verified';
             $baseRecord['opt_out_suppressed'] = $customerOptOutSuppressed;
             $baseRecord['exclusion_allowed'] = $legalBasisVerified && !$customerOptOutSuppressed;
+            $baseRecord['suppression_reasons'] = $customerReasons;
         }
 
         if (empty($phones)) {
@@ -590,11 +645,13 @@ try {
                 $isNatalBuyer = ($resCustId !== null && isset($natalBuyerCustomerIds[$resCustId]));
                 $resolvedNatalAmbiguous = $resCustId !== null && isset($natalAmbiguousCustomerIds[$resCustId]);
                 $dispatchOptOutSuppressed = $isHumanOptOutSuppressed($phone, $resCustId);
+                $dispatchReasons = $collectSuppressionReasons($phone, $resCustId);
                 $dispatchRec['bought_natal_2026'] = $isNatalBuyer;
                 $dispatchRec['natal_purchase_check_status'] = $resolvedNatalAmbiguous ? 'unavailable' : 'verified';
                 $dispatchRec['natal_identity_status'] = ($resolvedNatalAmbiguous || $dispatchIdentityBaseAmbiguous) ? 'ambiguous' : 'verified';
                 $dispatchRec['opt_out_suppressed'] = $dispatchOptOutSuppressed;
                 $dispatchRec['exclusion_allowed'] = $legalBasisVerified && !$dispatchOptOutSuppressed;
+                $dispatchRec['suppression_reasons'] = $dispatchReasons;
             }
             $records[] = $dispatchRec;
             $proposalRecordsCount++;
@@ -713,6 +770,7 @@ try {
         $originQuality['candidate_natal_orders_created_2026'] = count($natalOrderIds2026);
         $originQuality['natal_buyer_customer_ids'] = count($natalBuyerCustomerIds);
         $originQuality['natal_2026_reconciliation'] = $natalReconciliation;
+        $originQuality['suppression_rules_by_reason'] = $suppressionRulesByReason;
         $originQuality['modern_lead_sources_audit'] = $modernLeadAudit;
     }
 

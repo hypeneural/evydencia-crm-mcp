@@ -492,3 +492,99 @@ test('Phase 5 MCP: Coordinated inclusion + exclusion export, buyer drift block, 
 
   await client.close();
 });
+
+test('Phase 6 (3A, 3B, 3D): Companion drift invalidates coordinated session, suppression reasons breakdown, and release identity exposed', async () => {
+  // 3B: Non-buyer suppression breakdown by reason (cancelled buyer with stale purchase_completed, opt_out, manual, other)
+  const reasonRecords = [
+    mkRow({source_id: 'c-ok', phone: '+5548994000001', email: 'ok@example.invalid'}),
+    mkRow({source_id: 'c-stale-pc', phone: '+5548994000002', email: 'stale@example.invalid',
+      bought_2026: false, bought_natal_2026: false, suppressed: true, opt_out_suppressed: false,
+      suppression_reasons: ['purchase_completed_auto'], marketing_allowed: false}),
+    mkRow({source_id: 'c-optout', phone: '+5548994000003', email: 'opt@example.invalid',
+      suppressed: true, opt_out_suppressed: true, suppression_reasons: ['opt_out'], marketing_allowed: false}),
+    mkRow({source_id: 'c-manual', phone: '+5548994000004', email: 'man@example.invalid',
+      suppressed: true, opt_out_suppressed: true, suppression_reasons: ['manual'], marketing_allowed: false}),
+    mkRow({source_id: 'c-other-sup', phone: '+5548994000005', email: 'oth@example.invalid',
+      suppressed: true, opt_out_suppressed: true, suppression_reasons: [], marketing_allowed: false}),
+  ];
+  const dualReasons = buildDualMetaAudiencePreview({records: reasonRecords, coverage: mkCoverage(reasonRecords)});
+  assert.equal(dualReasons.natal_only_2026.counts.excluded_suppressed, 4);
+  assert.deepEqual(dualReasons.natal_only_2026.counts.excluded_suppressed_by_reason, {
+    purchase_completed_auto: 1,
+    opt_out: 1,
+    manual: 1,
+    other: 1,
+  });
+  assert.deepEqual(dualReasons.comparison.suppressions_excluded_by_reason_natal_only, {
+    purchase_completed_auto: 1,
+    opt_out: 1,
+    manual: 1,
+    other: 1,
+  });
+
+  // 3A + 3D: Companion population drift between preview and export MUST fail closed & invalidate both keys!
+  let mutateCompanionOnly = false;
+  let seq = 0;
+  const gw = makeTestGw({
+    metaAudienceRead: async () => {
+      seq++;
+      const snap = buildGatewaySnapshot({snapId: 'snapshot-p6-coord-20261209-' + seq});
+      if (mutateCompanionOnly) {
+        // Opt-out buyer #1 (records[1]): inclusion CSV is UNCHANGED, ONLY companion exclusion CSV changes!
+        snap.records[1].opt_out_suppressed = true;
+        snap.records[1].exclusion_allowed = false;
+      }
+      return snap;
+    },
+  });
+  const client = await connectClient(gw, 'fake-op7-export');
+
+  // 3D: crm_capacidades exposes sanitized meta_audience_release with file SHA-256 prefixes (zero paths!)
+  const cap = await client.callTool({name: 'crm_capacidades', arguments: {}});
+  assert.equal(cap.structuredContent.meta_audience_release.release_tag, 'meta-natal-only-isolated-20261209-v2');
+  assert.equal(cap.structuredContent.meta_audience_release.coordinated_revalidation_strict, true);
+  assert.equal(cap.structuredContent.meta_audience_release.suppression_reason_breakdown, true);
+  assert.match(cap.structuredContent.meta_audience_release.file_integrity_sha256_prefix.meta_audience_csv_mjs, /^[0-9a-f]{12}$/);
+  assert.match(cap.structuredContent.meta_audience_release.file_integrity_sha256_prefix.crm_meta_audience_read_php, /^[0-9a-f]{12}$/);
+
+  const prev = await client.callTool({
+    name: 'crm_meta_publico_natal_previa',
+    arguments: {regra_compra: PURCHASE_RULE_NATAL_2026, modo_publico: 'nao_compradores'},
+  });
+  assert.equal(prev.isError, undefined);
+  assert.equal(prev.structuredContent.release_identity.release_tag, 'meta-natal-only-isolated-20261209-v2');
+  const sid = prev.structuredContent.snapshot_id;
+
+  // Now mutate ONLY the companion exclusion population; inclusion export MUST FAIL CLOSED!
+  mutateCompanionOnly = true;
+  const blockedComp = await client.callTool({
+    name: 'crm_meta_publico_natal_exportar',
+    arguments: {confirmado_pelo_operador: true, snapshot_id: sid, regra_compra: PURCHASE_RULE_NATAL_2026, modo_publico: 'nao_compradores'},
+  });
+  assert.equal(blockedComp.isError, true);
+  assert.equal(JSON.parse(blockedComp.content[0].text).error, 'crm_meta_audience_coordinated_companion_changed_review_again');
+
+  // Companion cache key MUST also have been invalidated!
+  const blockedCompKey = await client.callTool({
+    name: 'crm_meta_publico_natal_exportar',
+    arguments: {confirmado_pelo_operador: true, snapshot_id: sid, regra_compra: PURCHASE_RULE_NATAL_2026, modo_publico: 'exclusao_compradores_natal'},
+  });
+  assert.equal(blockedCompKey.isError, true);
+  assert.equal(JSON.parse(blockedCompKey.content[0].text).error, 'crm_meta_audience_snapshot_missing_or_expired');
+
+  // Fresh preview after drift succeeds and records revalidated_at + disjoint_alone_not_full_eligibility_proof=true
+  const prevFresh = await client.callTool({
+    name: 'crm_meta_publico_natal_previa',
+    arguments: {forcar_atualizacao: true, regra_compra: PURCHASE_RULE_NATAL_2026, modo_publico: 'nao_compradores'},
+  });
+  const expOk = await client.callTool({
+    name: 'crm_meta_publico_natal_exportar',
+    arguments: {confirmado_pelo_operador: true, snapshot_id: prevFresh.structuredContent.snapshot_id, regra_compra: PURCHASE_RULE_NATAL_2026, modo_publico: 'nao_compradores'},
+  });
+  assert.equal(expOk.isError, undefined);
+  assert.equal(typeof expOk.structuredContent.reconciliation.revalidated_at, 'string');
+  assert.equal(expOk.structuredContent.reconciliation.disjoint_alone_not_full_eligibility_proof, true);
+  assert.equal(expOk.structuredContent.release_identity.release_tag, 'meta-natal-only-isolated-20261209-v2');
+
+  await client.close();
+});
