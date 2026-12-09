@@ -11,6 +11,12 @@ const REQUIRED_COVERAGE = ['customers_complete','proposals_complete','purchases_
   'suppression_complete','marketing_permission_complete','identity_crosscheck_complete'];
 const HEADER = 'email,phone,fn,ln,country';
 const CONTROL = /[\u0000-\u001f\u007f]/g;
+export const PURCHASE_RULE_ANY_2026 = 'ANY_VALID_PURCHASE_2026';
+export const PURCHASE_RULE_NATAL_2026 = 'ANY_VALID_NATAL_PURCHASE_2026';
+export const SUPPORTED_PURCHASE_RULES = Object.freeze([PURCHASE_RULE_ANY_2026, PURCHASE_RULE_NATAL_2026]);
+export const AUDIENCE_MODE_NON_BUYERS = 'non_buyers';
+export const AUDIENCE_MODE_NATAL_BUYERS_EXCLUSION = 'natal_buyers_exclusion';
+export const SUPPORTED_AUDIENCE_MODES = Object.freeze([AUDIENCE_MODE_NON_BUYERS, AUDIENCE_MODE_NATAL_BUYERS_EXCLUSION]);
 
 export function normalizePhone(raw) {
   if (typeof raw !== 'string' || raw.length > 40) return null;
@@ -63,9 +69,25 @@ function csvEscape(raw) {
   const s = String(raw??'');
   return /[",\r\n]/.test(s) ? '"' + s.replaceAll('"','""') + '"' : s;
 }
-function validateCoverage(c) {
+function validateCoverage(c, purchaseRule = PURCHASE_RULE_ANY_2026, audienceMode = AUDIENCE_MODE_NON_BUYERS) {
+  if (!SUPPORTED_PURCHASE_RULES.includes(purchaseRule)) {
+    throw Error('EXPORT_BLOCKED_UNSUPPORTED_PURCHASE_RULE');
+  }
+  if (!SUPPORTED_AUDIENCE_MODES.includes(audienceMode)) {
+    throw Error('EXPORT_BLOCKED_UNSUPPORTED_AUDIENCE_MODE');
+  }
+  if (audienceMode === AUDIENCE_MODE_NATAL_BUYERS_EXCLUSION && purchaseRule !== PURCHASE_RULE_NATAL_2026) {
+    throw Error('EXPORT_BLOCKED_EXCLUSION_REQUIRES_NATAL_RULE');
+  }
+  const supported = Array.isArray(c?.supported_purchase_rules)
+    ? c.supported_purchase_rules
+    : (typeof c?.purchase_rule === 'string' ? [c.purchase_rule] : []);
+  const ruleSupported = supported.includes(purchaseRule) || c?.purchase_rule === purchaseRule;
+  const natalCompleteOk = purchaseRule !== PURCHASE_RULE_NATAL_2026
+    || c?.purchases_natal_2026_complete === true
+    || c?.purchase_rule === PURCHASE_RULE_NATAL_2026;
   if (!c || typeof c !== 'object' || c.target_year !== 2026
-      || c.purchase_rule !== 'ANY_VALID_PURCHASE_2026'
+      || !ruleSupported || !natalCompleteOk
       || !/^[A-Za-z0-9_-]{8,96}$/.test(String(c.snapshot_id||''))
       || typeof c.as_of !== 'string' || !Number.isFinite(Date.parse(c.as_of))
       || !REQUIRED_COVERAGE.every(k=>c[k]===true)
@@ -80,17 +102,29 @@ function validateCoverage(c) {
  *  Each record is either a customer or verified Natal 2026 proposal recipient.
  *  Phone-less records still participate in email-linked buyer/opt-out exclusion;
  *  they NEVER appear in the exported CSV.
+ *
+ *  Supports explicit versioned purchaseRule ('ANY_VALID_PURCHASE_2026' default,
+ *  or 'ANY_VALID_NATAL_PURCHASE_2026') and audienceMode ('non_buyers' default,
+ *  or 'natal_buyers_exclusion' derived from the exact same consistent snapshot).
  */
-export function buildMetaAudienceCsv({records,coverage}={}) {
-  validateCoverage(coverage);
+export function buildMetaAudienceCsv({records, coverage, purchaseRule, audienceMode = AUDIENCE_MODE_NON_BUYERS} = {}) {
+  const effectiveRule = purchaseRule ?? coverage?.purchase_rule ?? PURCHASE_RULE_ANY_2026;
+  validateCoverage(coverage, effectiveRule, audienceMode);
   if (!Array.isArray(records) || records.length > MAX_RECORDS) {
     throw Error('EXPORT_BLOCKED_INVALID_RECORDS');
   }
   const counts={
     input:records.length, customer_records:0, proposal_records:0,
     input_missing_phone:0, input_invalid_phone:0,
+    total_identity_groups:0,
+    customer_only_groups:0,
+    proposal_only_groups:0,
+    customer_and_proposal_overlap_groups:0,
     duplicate_identity_rows:0, duplicate_phone_rows_collapsed:0,
-    excluded_2026_buyer:0, excluded_suppressed:0,
+    excluded_2026_buyer:0, excluded_natal_2026_buyer:0,
+    excluded_non_natal_buyer:0,
+    other_2026_product_buyers_reeligible:0,
+    excluded_suppressed:0,
     // Overlap counters are diagnostic: the exclusion precedence below means
     // excluded_suppressed may be zero even when suppressed buyers exist.
     identity_groups_with_buyer:0,
@@ -101,6 +135,7 @@ export function buildMetaAudienceCsv({records,coverage}={}) {
     dropped_phone_less_rows_in_eligible_groups:0,
     eligible_people:0, export_rows:0,
   };
+  const isNatalRule = effectiveRule === PURCHASE_RULE_NATAL_2026;
   const normalized=[];
   for (const r of records) {
     if (!r || typeof r!=='object' || !['customer','proposal_2026'].includes(r.source)
@@ -116,24 +151,46 @@ export function buildMetaAudienceCsv({records,coverage}={}) {
         || (r.email!=null&&typeof r.email!=='string')) {
       throw Error('EXPORT_BLOCKED_INVALID_RECORD_CONTRACT');
     }
+    if (isNatalRule) {
+      const natalCheckStatus = r.natal_purchase_check_status ?? r.purchase_check_status;
+      const natalIdStatus = r.natal_identity_status ?? r.identity_status;
+      if (typeof r.bought_natal_2026 !== 'boolean'
+          || !['verified','unavailable'].includes(natalCheckStatus)
+          || !['verified','ambiguous','unknown'].includes(natalIdStatus)) {
+        throw Error('EXPORT_BLOCKED_INVALID_NATAL_RECORD_CONTRACT');
+      }
+    }
+    const effectivePurchaseStatus = isNatalRule
+      ? (r.natal_purchase_check_status ?? r.purchase_check_status)
+      : r.purchase_check_status;
+    const effectiveIdentityStatus = isNatalRule
+      ? (r.natal_identity_status ?? r.identity_status)
+      : r.identity_status;
     // Unknown purchase for one person is quarantined, NOT silently deemed
     // a non-buyer and not allowed to stop exports of all unrelated customers.
     // Suppression or lawful-basis verification is still GLOBAL fail-closed.
     if (r.suppression_check_status!=='verified'
         || r.marketing_permission_status!=='verified'
-        || (r.purchase_check_status!=='verified'
-            && r.identity_status==='verified')) {
+        || (effectivePurchaseStatus!=='verified'
+            && effectiveIdentityStatus==='verified')) {
       throw Error('EXPORT_BLOCKED_RECORD_HAS_UNVERIFIED_ELIGIBILITY');
     }
     counts[r.source==='customer'?'customer_records':'proposal_records']++;
     const phone = normalizePhone(r.phone);
     if (!r.phone || !String(r.phone).trim()) counts.input_missing_phone++;
     else if (phone === null) counts.input_invalid_phone++;
+    const optOutSuppressed = typeof r.opt_out_suppressed === 'boolean' ? r.opt_out_suppressed : r.suppressed;
+    const exclusionAllowed = typeof r.exclusion_allowed === 'boolean' ? r.exclusion_allowed : r.marketing_allowed;
     normalized.push({
       source:r.source,source_id:r.source_id,
       phone,email:normalizeEmail(r.email),name:normalizeName(r.name),
-      bought_2026:r.bought_2026,suppressed:r.suppressed,
-      marketing_allowed:r.marketing_allowed,identity_status:r.identity_status,
+      bought_2026:r.bought_2026,
+      bought_natal_2026:typeof r.bought_natal_2026==='boolean'?r.bought_natal_2026:false,
+      suppressed:r.suppressed,
+      opt_out_suppressed:optOutSuppressed,
+      marketing_allowed:r.marketing_allowed,
+      exclusion_allowed:exclusionAllowed,
+      identity_status:effectiveIdentityStatus,
     });
   }
   if (counts.customer_records!==coverage.source_counts.customers
@@ -142,6 +199,7 @@ export function buildMetaAudienceCsv({records,coverage}={}) {
   }
 
   // Union-find: O(N alpha(N)). Exact phone/email and verified source ID joins.
+  // NEVER deduplicates by last 8 digits of phone.
   // Excluding a buyer/opt-out excludes the entire associated component.
   const parent=normalized.map((_,i)=>i);
   const size=normalized.map(()=>1);
@@ -170,20 +228,48 @@ export function buildMetaAudienceCsv({records,coverage}={}) {
   }
   const exportRows=[];
   for(const entries of groups.values()) {
+    counts.total_identity_groups++;
+    const hasCustomer = entries.some(r=>r.source==='customer');
+    const hasProposal = entries.some(r=>r.source==='proposal_2026');
+    if (hasCustomer && hasProposal) counts.customer_and_proposal_overlap_groups++;
+    else if (hasCustomer) counts.customer_only_groups++;
+    else if (hasProposal) counts.proposal_only_groups++;
+
     counts.duplicate_identity_rows+=entries.length-1;
-    const anyBuyer=entries.some(r=>r.bought_2026);
+    const anyBroadBuyer=entries.some(r=>r.bought_2026);
+    const anyNatalBuyer=entries.some(r=>r.bought_natal_2026);
+    const anyBuyer = isNatalRule ? anyNatalBuyer : anyBroadBuyer;
     const anySuppression=entries.some(r=>r.suppressed);
+    const anyHumanOptOut=entries.some(r=>r.opt_out_suppressed);
     if(anyBuyer)counts.identity_groups_with_buyer++;
     if(anySuppression)counts.identity_groups_with_suppression++;
     if(anyBuyer&&anySuppression)counts.identity_groups_buyer_and_suppressed++;
-    // Exclusion decisions remain unchanged; overlap counters are additional
-    // information so a zero excluded_suppressed does NOT mean zero opt-outs.
-    if(anyBuyer){counts.excluded_2026_buyer++;continue;}
-    if(anySuppression){counts.excluded_suppressed++;continue;}
-    if(entries.some(r=>!r.marketing_allowed)){counts.excluded_no_marketing_permission++;continue;}
-    if(entries.some(r=>r.identity_status!=='verified')){counts.excluded_ambiguous_or_unknown++;continue;}
-    const ids=new Set(entries.filter(r=>r.source==='customer').map(r=>r.source_id));
-    if(ids.size>1){counts.excluded_conflicting_customer_ids++;continue;}
+
+    if (audienceMode === AUDIENCE_MODE_NATAL_BUYERS_EXCLUSION) {
+      // Complementary exclusion audience: ONLY valid Natal 2026 buyers who are
+      // eligible for exclusion-list processing (respects human opt-out, identity
+      // integrity, conflict quarantine and valid phone normalization).
+      if(!anyNatalBuyer){counts.excluded_non_natal_buyer++;continue;}
+      if(anyHumanOptOut){counts.excluded_suppressed++;continue;}
+      if(entries.some(r=>!r.exclusion_allowed)){counts.excluded_no_marketing_permission++;continue;}
+      if(entries.some(r=>r.identity_status!=='verified')){counts.excluded_ambiguous_or_unknown++;continue;}
+      const ids=new Set(entries.filter(r=>r.source==='customer').map(r=>r.source_id));
+      if(ids.size>1){counts.excluded_conflicting_customer_ids++;continue;}
+    } else {
+      // Primary non-buyers remarketing inclusion audience.
+      // Exclusion decisions remain unchanged; overlap counters are additional
+      // information so a zero excluded_suppressed does NOT mean zero opt-outs.
+      if(anyBuyer){
+        counts.excluded_2026_buyer++;
+        if(anyNatalBuyer)counts.excluded_natal_2026_buyer++;
+        continue;
+      }
+      if(anySuppression){counts.excluded_suppressed++;continue;}
+      if(entries.some(r=>!r.marketing_allowed)){counts.excluded_no_marketing_permission++;continue;}
+      if(entries.some(r=>r.identity_status!=='verified')){counts.excluded_ambiguous_or_unknown++;continue;}
+      const ids=new Set(entries.filter(r=>r.source==='customer').map(r=>r.source_id));
+      if(ids.size>1){counts.excluded_conflicting_customer_ids++;continue;}
+    }
 
     const valid = entries.filter(r=>r.phone!==null);
     if(!valid.length){counts.excluded_no_valid_phone++;continue;}
@@ -210,6 +296,9 @@ export function buildMetaAudienceCsv({records,coverage}={}) {
       }
     }
     counts.eligible_people++;
+    if (audienceMode === AUDIENCE_MODE_NON_BUYERS && isNatalRule && anyBroadBuyer && !anyNatalBuyer) {
+      counts.other_2026_product_buyers_reeligible++;
+    }
     for(const r of phones.values())exportRows.push(r);
   }
   exportRows.sort((a,b)=>a.phone<b.phone?-1:a.phone>b.phone?1:0);
@@ -224,10 +313,73 @@ export function buildMetaAudienceCsv({records,coverage}={}) {
   return {
     schema:'evyd-meta-audience-export-v3',
     as_of:coverage.as_of,snapshot_id:coverage.snapshot_id,
-    purchase_rule:coverage.purchase_rule,counts,
+    purchase_rule:effectiveRule,
+    audience_mode:audienceMode,
+    counts,
     sha256:createHash('sha256').update(csv).digest('hex'),
     csv,contains_personal_data:true,
     source:'CRM_SNAPSHOT_VERIFIED_BY_UPSTREAM_NOT_BY_FORMATTER',
+  };
+}
+
+/**
+ * Generates side-by-side previews of ANY_VALID_PURCHASE_2026 vs
+ * ANY_VALID_NATAL_PURCHASE_2026 (plus complementary Natal buyers exclusion)
+ * over the EXACT SAME consistent snapshot. Returns aggregates + results.
+ */
+export function buildDualMetaAudiencePreview({records, coverage} = {}) {
+  const broad = buildMetaAudienceCsv({
+    records, coverage,
+    purchaseRule: PURCHASE_RULE_ANY_2026,
+    audienceMode: AUDIENCE_MODE_NON_BUYERS,
+  });
+  const natalOnly = buildMetaAudienceCsv({
+    records, coverage,
+    purchaseRule: PURCHASE_RULE_NATAL_2026,
+    audienceMode: AUDIENCE_MODE_NON_BUYERS,
+  });
+  const natalBuyersExclusion = buildMetaAudienceCsv({
+    records, coverage,
+    purchaseRule: PURCHASE_RULE_NATAL_2026,
+    audienceMode: AUDIENCE_MODE_NATAL_BUYERS_EXCLUSION,
+  });
+  const bc = broad.counts;
+  const nc = natalOnly.counts;
+  const ec = natalBuyersExclusion.counts;
+  return {
+    snapshot_id: coverage.snapshot_id,
+    as_of: coverage.as_of,
+    broad_2026: broad,
+    natal_only_2026: natalOnly,
+    natal_buyers_exclusion: natalBuyersExclusion,
+    comparison: {
+      total_crm_customer_records: nc.customer_records,
+      total_natal_2026_lead_records: nc.proposal_records,
+      total_identity_groups: nc.total_identity_groups,
+      customer_only_groups: nc.customer_only_groups,
+      exclusive_leads_without_customer: nc.proposal_only_groups,
+      customer_lead_overlap: nc.customer_and_proposal_overlap_groups,
+      broad_2026_buyers_excluded: bc.excluded_2026_buyer,
+      valid_natal_2026_buyers_excluded: nc.excluded_natal_2026_buyer,
+      other_2026_product_buyers_reeligible: nc.other_2026_product_buyers_reeligible,
+      suppressions_excluded_natal_only: nc.excluded_suppressed,
+      suppressions_total_groups: nc.identity_groups_with_suppression,
+      ambiguous_excluded_natal_only: nc.excluded_ambiguous_or_unknown,
+      conflicting_identities_excluded_natal_only: nc.excluded_conflicting_customer_ids,
+      no_valid_phone_excluded_natal_only: nc.excluded_no_valid_phone,
+      duplicate_identity_rows: nc.duplicate_identity_rows,
+      duplicate_phone_rows_collapsed_broad: bc.duplicate_phone_rows_collapsed,
+      duplicate_phone_rows_collapsed_natal_only: nc.duplicate_phone_rows_collapsed,
+      eligible_people_broad_2026: bc.eligible_people,
+      export_rows_broad_2026: bc.export_rows,
+      eligible_people_natal_only_2026: nc.eligible_people,
+      export_rows_natal_only_2026: nc.export_rows,
+      delta_eligible_people_natal_vs_broad: nc.eligible_people - bc.eligible_people,
+      delta_export_rows_natal_vs_broad: nc.export_rows - bc.export_rows,
+      natal_buyers_exclusion_eligible_people: ec.eligible_people,
+      natal_buyers_exclusion_export_rows: ec.export_rows,
+      coverage_complete: true,
+    },
   };
 }
 

@@ -14,18 +14,25 @@ for(let i=0;i<args.length;i+=2){
  opts[args[i]]=args[i+1];
 }
 const expected=['--file','--sha256','--rows','--people','--emails'];
-if(Object.keys(opts).length!==expected.length||expected.some(k=>!opts[k])){
- console.error('META_CSV_AUDIT_USAGE: --file PATH --sha256 DIGEST --rows N --people N --emails N');
+const allowed=new Set([...expected,'--mode']);
+const badKey=Object.keys(opts).some(k=>!allowed.has(k));
+if(badKey||expected.some(k=>!opts[k])){
+ console.error('META_CSV_AUDIT_USAGE: --file PATH --sha256 DIGEST --rows N --people N --emails N [--mode nao_compradores|exclusao_compradores_natal]');
  process.exitCode=2;
 }else{
  try{
+  const mode=opts['--mode']||'nao_compradores';
+  if(!['nao_compradores','exclusao_compradores_natal'].includes(mode)){
+   throw Error('META_CSV_AUDIT_INVALID_ARGS');
+  }
+  const minRows=mode==='exclusao_compradores_natal'?1:100;
   const csv=await readFile(opts['--file'],'utf8');
   const result=auditLocalMetaCsv(csv,{
    sha256:opts['--sha256'],rows:Number(opts['--rows']),
    eligible_people:Number(opts['--people']),
    rows_with_email:Number(opts['--emails'])
-  });
-  console.log(JSON.stringify(result));
+  },{minRows});
+  console.log(JSON.stringify({...result,audience_mode:mode}));
  }catch(e){
   // Never report file path or actual CSV in errors.
   const code=/^META_CSV_[A-Z0-9_]+$/.test(e?.message||'')

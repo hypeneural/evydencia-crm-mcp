@@ -2,17 +2,18 @@
 // authenticated operator. No PII, file paths or raw customer records in output.
 import {validateMetaCustomerListCsv} from './meta-audience-csv-validator.mjs';
 
-export function auditLocalMetaCsv(csv,receipt){
+export function auditLocalMetaCsv(csv,receipt,{minRows=100}={}){
+ const effectiveMin=Number.isSafeInteger(minRows)&&minRows>=1?minRows:100;
  if(!receipt || typeof receipt!=='object'
     || !/^[a-f0-9]{64}$/i.test(String(receipt.sha256||''))
-    || !Number.isSafeInteger(receipt.rows)||receipt.rows<100
+    || !Number.isSafeInteger(receipt.rows)||receipt.rows<effectiveMin
     || !Number.isSafeInteger(receipt.eligible_people)
-    || receipt.eligible_people<100||receipt.eligible_people>receipt.rows
+    || receipt.eligible_people<effectiveMin||receipt.eligible_people>receipt.rows
     || !Number.isSafeInteger(receipt.rows_with_email)
     || receipt.rows_with_email<0||receipt.rows_with_email>receipt.rows){
    throw Error('META_CSV_AUDIT_INVALID_RECEIPT');
  }
- const check=validateMetaCustomerListCsv(csv,{minRows:100});
+ const check=validateMetaCustomerListCsv(csv,{minRows:effectiveMin});
  if(check.sha256!==receipt.sha256.toLowerCase()){
   throw Error('META_CSV_AUDIT_SHA256_MISMATCH');
  }

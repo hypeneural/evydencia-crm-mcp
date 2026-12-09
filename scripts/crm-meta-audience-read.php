@@ -171,6 +171,29 @@ try {
         if (!is_bool($decision->allowed)) throw new \RuntimeException('suppression_decision_unavailable');
         return !$decision->allowed;
     };
+    // Separate true human opt-out/suppression from automatic post-purchase
+    // communication stop ('purchase_completed') so the complementary Natal 2026
+    // buyers exclusion list excludes buyers without uploading opted-out people.
+    $isHumanOptOutSuppressed = static function (?string $phone, ?int $customerId = null)
+        use ($hasher, $suppressionEvaluator, $rulesByHash, $rulesByCustomer, $at): bool {
+        if ($phone === null && $customerId === null) return false;
+        $hash = $phone !== null ? $hasher->hash($phone) : '';
+        $context = \App\Services\CommunicationSuppression\Data\CommunicationContext::create(
+            phoneE164: $phone ?? '+550000000000',
+            phoneLookupHash: $hash,
+            customerId: $customerId,
+            channel: 'whatsapp', communicationClass: 'marketing',
+            scopeType: 'season', scopeKey: 'natal:2026', evaluatedAt: $at
+        );
+        $matches = array_values(array_filter(
+            array_merge($rulesByHash[$hash] ?? [], $rulesByCustomer[$customerId] ?? []),
+            static fn ($rule): bool => strtolower((string) ($rule->reason_code ?? '')) !== 'purchase_completed'
+        ));
+        if ($matches === []) return false;
+        $decision = $suppressionEvaluator->evaluateRules($matches, $context);
+        if (!is_bool($decision->allowed)) throw new \RuntimeException('suppression_decision_unavailable');
+        return !$decision->allowed;
+    };
 
     // 4. Resolve 2026 Purchases (ANY_VALID_PURCHASE_2026)
     // Orders created in 2026
@@ -268,6 +291,107 @@ try {
         if ($decision['ambiguous']) $ambiguousCustomerIds[$cId] = true;
     }
 
+    // 4B. Resolve Natal 2026 ONLY valid buyers (ANY_VALID_NATAL_PURCHASE_2026)
+    // inside the SAME REPEATABLE READ consistent snapshot.
+    // Reuses App\Services\Reports\NatalValidOrdersQuery::getValidCustomerIds($at, 2026, 'natal')
+    // when available and reconciles partial-paid waiting_payment Natal 2026 orders.
+    $natalOrderIds2026 = [];
+    foreach (array_chunk(array_keys($orders2026Ids), 1000) as $orderBatch) {
+        $natalItems = $DB::table('orders_items as oi')
+            ->join('products as p', 'p.id', '=', 'oi.product_id')
+            ->whereIn('oi.order_id', $orderBatch)
+            ->where('p.slug', 'natal')
+            ->distinct()
+            ->pluck('oi.order_id');
+        foreach ($natalItems as $noId) {
+            $natalOrderIds2026[(int) $noId] = true;
+        }
+    }
+
+    $canonicalNatalQueryUsed = false;
+    $canonicalNatalValidOrderIds = [];
+    $canonicalNatalValidCustomerIds = [];
+    if (class_exists(\App\Services\Reports\NatalValidOrdersQuery::class)) {
+        $natalValidQuery = app(\App\Services\Reports\NatalValidOrdersQuery::class);
+        foreach ($natalValidQuery->getValidOrderIds($at, 2026, 'natal') as $voId) {
+            $canonicalNatalValidOrderIds[(int) $voId] = true;
+        }
+        foreach ($natalValidQuery->getValidCustomerIds($at, 2026, 'natal') as $vcId) {
+            $canonicalNatalValidCustomerIds[(int) $vcId] = true;
+        }
+        $canonicalNatalQueryUsed = true;
+    }
+
+    // Check abortive timestamps vs positive payments on 2026 Natal orders for
+    // deterministic partial-payment & reactivation reconciliation.
+    $natalLatestAbortiveAt = [];
+    $natalLatestPaymentAt = [];
+    if (!empty($natalOrderIds2026)) {
+        foreach (array_chunk(array_keys($natalOrderIds2026), 1000) as $natalBatch) {
+            $abortRows = $DB::table('orders_status')
+                ->whereIn('order_id', $natalBatch)
+                ->whereIn('status', ['order_aborted', 'payment_chargeback', 'payment_refunded'])
+                ->where('created_at', '<=', $at->format('Y-m-d H:i:s'))
+                ->groupBy('order_id')
+                ->selectRaw('order_id, MAX(created_at) AS max_abort_at')
+                ->get();
+            foreach ($abortRows as $ar) {
+                $natalLatestAbortiveAt[(int) $ar->order_id] = (string) $ar->max_abort_at;
+            }
+            $payRows = $DB::table('orders_installments')
+                ->whereIn('order_id', $natalBatch)
+                ->whereNotNull('payment_at')
+                ->where('payment_at', '<=', $at->format('Y-m-d H:i:s'))
+                ->where('payment_total', '>', 0)
+                ->groupBy('order_id')
+                ->selectRaw('order_id, MAX(payment_at) AS max_pay_at')
+                ->get();
+            foreach ($payRows as $pr) {
+                $natalLatestPaymentAt[(int) $pr->order_id] = (string) $pr->max_pay_at;
+            }
+        }
+    }
+
+    $natalBuyerCustomerIds = [];
+    $natalAmbiguousCustomerIds = [];
+    $natalPartialPaidWaitingCustomerIds = [];
+    foreach ($ordersByCustomer as $cId => $orderMap) {
+        $natalFacts = [];
+        foreach (array_keys($orderMap) as $oId) {
+            if (!isset($orders2026Ids[$oId]) || !isset($natalOrderIds2026[$oId])) {
+                continue;
+            }
+            $maxAbort = $natalLatestAbortiveAt[$oId] ?? null;
+            $maxPay = $natalLatestPaymentAt[$oId] ?? null;
+            $hasUnreversedPay = $maxPay !== null && ($maxAbort === null || $maxPay > $maxAbort);
+            $natalFacts[] = [
+                'is_natal' => true,
+                'created_2026' => true,
+                'status' => $latestStatusByOrder[$oId] ?? null,
+                'has_status' => isset($ordersWithStatus[$oId]),
+                'paid_2026' => isset($paidOrderIds2026[$oId]),
+                'valid_in_canonical_query' => $canonicalNatalQueryUsed ? isset($canonicalNatalValidOrderIds[$oId]) : null,
+                'has_unreversed_payment' => $hasUnreversedPay,
+                'aborted_after_evidence' => $maxAbort !== null && ($maxPay === null || $maxAbort >= $maxPay) && !$canonicalNatalQueryUsed,
+                'reactivated' => $canonicalNatalQueryUsed && isset($canonicalNatalValidOrderIds[$oId]),
+            ];
+        }
+        $natalDecision = evyMetaAudienceClassifyNatalPurchases2026($natalFacts);
+        if ($natalDecision['buyer'] || isset($canonicalNatalValidCustomerIds[$cId])) {
+            $natalBuyerCustomerIds[$cId] = true;
+            if ($natalDecision['partial_paid_waiting_payment'] && !isset($canonicalNatalValidCustomerIds[$cId])) {
+                $natalPartialPaidWaitingCustomerIds[$cId] = true;
+            }
+        }
+        if ($natalDecision['ambiguous']) {
+            $natalAmbiguousCustomerIds[$cId] = true;
+        }
+    }
+    foreach (array_keys($canonicalNatalValidCustomerIds) as $vcId) {
+        $natalBuyerCustomerIds[$vcId] = true;
+    }
+    $nonNatal2026OnlyBuyerCustomerIds = array_diff_key($buyerCustomerIds, $natalBuyerCustomerIds);
+
     // 5. Query ALL Customers
     $customers = $DB::table('customers')
         ->select(['id', 'uuid', 'name', 'email', 'whatsapp', 'phone', 'whatsapp_e164', 'phone_e164'])
@@ -302,11 +426,17 @@ try {
         $purchaseAmbiguous = isset($ambiguousCustomerIds[$cId]);
         $purchaseStatus = $purchaseAmbiguous ? 'unavailable' : 'verified';
 
+        $isNatalBuyer = isset($natalBuyerCustomerIds[$cId]);
+        $natalPurchaseAmbiguous = isset($natalAmbiguousCustomerIds[$cId]);
+        $natalPurchaseStatus = $natalPurchaseAmbiguous ? 'unavailable' : 'verified';
+
         // The domain evaluator handles channel, class, season/global and
         // customer_id rules; do not classify every active suppression equally.
         $customerSuppressed = $isSuppressed(null, $cId);
+        $customerOptOutSuppressed = $isHumanOptOutSuppressed(null, $cId);
         foreach ($phones as $p) {
-            if ($isSuppressed($p, $cId)) { $customerSuppressed = true; break; }
+            if ($isSuppressed($p, $cId)) { $customerSuppressed = true; }
+            if ($isHumanOptOutSuppressed($p, $cId)) { $customerOptOutSuppressed = true; }
         }
 
         $baseRecord = [
@@ -316,9 +446,14 @@ try {
             'email' => $email !== '' ? $email : null,
             'bought_2026' => $isBuyer,
             'purchase_check_status' => $purchaseStatus,
+            'bought_natal_2026' => $isNatalBuyer,
+            'natal_purchase_check_status' => $natalPurchaseStatus,
+            'natal_identity_status' => $natalPurchaseAmbiguous ? 'ambiguous' : 'verified',
             'suppressed' => $customerSuppressed,
+            'opt_out_suppressed' => $customerOptOutSuppressed,
             'suppression_check_status' => 'verified',
             'marketing_allowed' => $legalBasisVerified && !$customerSuppressed,
+            'exclusion_allowed' => $legalBasisVerified && !$customerOptOutSuppressed,
             'marketing_permission_status' => $legalBasisVerified ? 'verified' : 'unavailable',
             'identity_status' => $purchaseAmbiguous ? 'ambiguous' : 'verified',
         ];
@@ -339,7 +474,20 @@ try {
     // Missing expected flow is a failure, NOT an empty proposal population.
     $proposalRecordsCount = 0;
     $dispatchRecordsCount = 0;
+    $dispatchWithoutCustomerCount = 0;
+    $dispatchWithCustomerCount = 0;
     $scheduledRecordsCount = 0;
+    $modernLeadAudit = [
+        'natal_proposal_clicks_total' => 0,
+        'natal_proposal_clicks_scheduled' => 0,
+        'natal_proposal_clicks_review_unmaterialized' => 0,
+        'natal_proposal_clicks_blocked' => 0,
+        'proposal_intents_total' => 0,
+        'proposal_intents_scheduled' => 0,
+        'proposal_intents_unmaterialized_non_blocked' => 0,
+        'proposal_intents_blocked' => 0,
+        'proposal_group_intents_total' => 0,
+    ];
     if (!$flow) throw new \RuntimeException('natal_2026_proposal_flow_unavailable');
     if ($flow) {
         $campaignIds = array_values(array_filter(array_unique([
@@ -367,14 +515,21 @@ try {
             $resCustId = $d->resolved_customer_id !== null ? (int) $d->resolved_customer_id : null;
             if ($resCustId !== null && !isset($knownCustomerIds[$resCustId]))
                 throw new \RuntimeException('proposal_resolved_customer_missing');
+            if ($resCustId === null) $dispatchWithoutCustomerCount++;
+            else $dispatchWithCustomerCount++;
             $isBuyer = ($resCustId !== null && isset($buyerCustomerIds[$resCustId]));
+            $isNatalBuyer = ($resCustId !== null && isset($natalBuyerCustomerIds[$resCustId]));
             $resolvedCustomerAmbiguous = $resCustId !== null
                 && isset($ambiguousCustomerIds[$resCustId]);
-            $dispatchIdentityAmbiguous = $resolvedCustomerAmbiguous
-                || (int) $d->matched_customer_count > 1
+            $resolvedNatalAmbiguous = $resCustId !== null
+                && isset($natalAmbiguousCustomerIds[$resCustId]);
+            $dispatchIdentityBaseAmbiguous = (int) $d->matched_customer_count > 1
                 || str_contains(strtolower((string) $d->customer_resolution_status), 'ambig');
+            $dispatchIdentityAmbiguous = $resolvedCustomerAmbiguous || $dispatchIdentityBaseAmbiguous;
+            $dispatchNatalIdentityAmbiguous = $resolvedNatalAmbiguous || $dispatchIdentityBaseAmbiguous;
 
             $dispatchSuppressed = $isSuppressed($phone, $resCustId);
+            $dispatchOptOutSuppressed = $isHumanOptOutSuppressed($phone, $resCustId);
 
             $records[] = [
                 'source' => 'proposal_2026',
@@ -384,14 +539,64 @@ try {
                 'name' => '',
                 'bought_2026' => $isBuyer,
                 'purchase_check_status' => $resolvedCustomerAmbiguous ? 'unavailable' : 'verified',
+                'bought_natal_2026' => $isNatalBuyer,
+                'natal_purchase_check_status' => $resolvedNatalAmbiguous ? 'unavailable' : 'verified',
+                'natal_identity_status' => $dispatchNatalIdentityAmbiguous ? 'ambiguous' : 'verified',
                 'suppressed' => $dispatchSuppressed,
+                'opt_out_suppressed' => $dispatchOptOutSuppressed,
                 'suppression_check_status' => 'verified',
                 'marketing_allowed' => $legalBasisVerified && !$dispatchSuppressed,
+                'exclusion_allowed' => $legalBasisVerified && !$dispatchOptOutSuppressed,
                 'marketing_permission_status' => $legalBasisVerified ? 'verified' : 'unavailable',
                 'identity_status' => $dispatchIdentityAmbiguous ? 'ambiguous' : 'verified',
             ];
             $proposalRecordsCount++;
             $dispatchRecordsCount++;
+        }
+
+        // Read-only audit of modern intent/click tables (non-exported telemetry).
+        // Scheduled intents/clicks materialize 1:1 into proposal_dispatches above;
+        // review/expired/blocked rows did NOT pass complete eligibility checks.
+        $Schema = \Illuminate\Support\Facades\Schema::class;
+        if ($Schema::hasTable('natal_proposal_clicks')) {
+            $clickStats = $DB::table('natal_proposal_clicks')
+                ->where('proposal_flow_id', (int) $flow->id)
+                ->where('created_at', '>=', '2026-01-01 00:00:00')
+                ->where('created_at', '<', '2027-01-01 00:00:00')
+                ->selectRaw("status, COUNT(*) AS cnt")
+                ->groupBy('status')
+                ->get();
+            foreach ($clickStats as $cs) {
+                $cnt = (int) $cs->cnt;
+                $modernLeadAudit['natal_proposal_clicks_total'] += $cnt;
+                $st = strtolower((string) $cs->status);
+                if ($st === 'scheduled') $modernLeadAudit['natal_proposal_clicks_scheduled'] += $cnt;
+                elseif ($st === 'blocked') $modernLeadAudit['natal_proposal_clicks_blocked'] += $cnt;
+                else $modernLeadAudit['natal_proposal_clicks_review_unmaterialized'] += $cnt;
+            }
+        }
+        if ($Schema::hasTable('proposal_intents')) {
+            $intentStats = $DB::table('proposal_intents')
+                ->where('proposal_flow_id', (int) $flow->id)
+                ->where('created_at', '>=', '2026-01-01 00:00:00')
+                ->where('created_at', '<', '2027-01-01 00:00:00')
+                ->selectRaw("state, COUNT(*) AS cnt")
+                ->groupBy('state')
+                ->get();
+            foreach ($intentStats as $is) {
+                $cnt = (int) $is->cnt;
+                $modernLeadAudit['proposal_intents_total'] += $cnt;
+                $st = strtolower((string) $is->state);
+                if ($st === 'scheduled') $modernLeadAudit['proposal_intents_scheduled'] += $cnt;
+                elseif ($st === 'blocked') $modernLeadAudit['proposal_intents_blocked'] += $cnt;
+                else $modernLeadAudit['proposal_intents_unmaterialized_non_blocked'] += $cnt;
+            }
+        }
+        if ($Schema::hasTable('proposal_group_intents')) {
+            $modernLeadAudit['proposal_group_intents_total'] = (int) $DB::table('proposal_group_intents')
+                ->where('created_at', '>=', '2026-01-01 00:00:00')
+                ->where('created_at', '<', '2027-01-01 00:00:00')
+                ->count();
         }
 
         // Only audit legacy scheduled-only contacts; not proof of a quote request.
@@ -420,9 +625,11 @@ try {
         'as_of' => $asOf,
         'target_year' => 2026,
         'purchase_rule' => 'ANY_VALID_PURCHASE_2026',
+        'supported_purchase_rules' => ['ANY_VALID_PURCHASE_2026', 'ANY_VALID_NATAL_PURCHASE_2026'],
         'customers_complete' => true,
         'proposals_complete' => true,
         'purchases_2026_complete' => true,
+        'purchases_natal_2026_complete' => true,
         'suppression_complete' => true,
         'marketing_permission_complete' => $legalBasisVerified,
         'identity_crosscheck_complete' => true,
@@ -439,12 +646,22 @@ try {
             'customer_source_rows' => $customerRecordsCount,
             'proposal_source_rows' => $proposalRecordsCount,
             'candidate_orders_created_2026' => count($orders2026),
+            'candidate_natal_orders_created_2026' => count($natalOrderIds2026),
             'installments_paid_in_2026' => count($paidInstallments2026),
             'suppression_rules_examined' => count($suppressionRows),
             'suppression_scope' => 'whatsapp_or_all_marketing_global_or_natal2026',
             'buyer_customer_ids' => count($buyerCustomerIds),
             'ambiguous_customer_ids' => count($ambiguousCustomerIds),
+            'natal_valid_orders_query_used' => $canonicalNatalQueryUsed,
+            'natal_valid_customer_ids_canonical' => count($canonicalNatalValidCustomerIds),
+            'natal_buyer_customer_ids' => count($natalBuyerCustomerIds),
+            'natal_partial_paid_waiting_payment_customer_ids' => count($natalPartialPaidWaitingCustomerIds),
+            'natal_ambiguous_customer_ids' => count($natalAmbiguousCustomerIds),
+            'non_natal_2026_only_buyer_customer_ids' => count($nonNatal2026OnlyBuyerCustomerIds),
             'proposal_dispatch_rows' => $dispatchRecordsCount,
+            'proposal_dispatches_without_customer_id' => $dispatchWithoutCustomerCount,
+            'proposal_dispatches_with_customer_id' => $dispatchWithCustomerCount,
+            'modern_lead_sources_audit' => $modernLeadAudit,
             'scheduled_only_not_exported' => $scheduledRecordsCount,
             'dispatch_scheduled_does_not_prove_delivered' => true,
             'scheduled_does_not_prove_quote_requested' => true,
