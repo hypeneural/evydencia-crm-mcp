@@ -28,7 +28,7 @@
     "gateway:bench": "node scripts/bench-gateway.mjs"
   },
   "dependencies": {
-    "@modelcontextprotocol/client": "2.4.0",
+    "@modelcontextprotocol/client": "2.5.0",
     "@modelcontextprotocol/server": "2.4.0",
     "zod": "^4.0.0"
   }
